@@ -1,0 +1,6 @@
+<foo xmlns:ref="urn:example:animals">
+  <bar animal="true" ref:id="42">42</bar>
+  <bar animal="false">99</bar>
+  <bar ref:id="7"/>
+  <note>There are <em>42</em> cats &amp; dogs.</note>
+</foo>

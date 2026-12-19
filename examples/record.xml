@@ -1,0 +1,12 @@
+<record xmlns="http://www.loc.gov/MARC21/slim">
+  <controlfield tag="001">990012345</controlfield>
+  <datafield tag="245" ind1="1" ind2="0">
+    <subfield code="a">Cats :</subfield>
+    <subfield code="b">a history /</subfield>
+    <subfield code="c">A. Reader.</subfield>
+  </datafield>
+  <datafield tag="650" ind1=" " ind2="0">
+    <subfield code="a">Cats</subfield>
+    <subfield code="x">History.</subfield>
+  </datafield>
+</record>

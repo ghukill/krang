@@ -1,0 +1,144 @@
+# Krang
+
+Shred one XML or JSON document into a stream of nodes. No schema, field mapping,
+or database required. Each occurrence gets a parent pointer, so you can ask new
+questions later without having to parse a flattened key or reopen the document.
+
+## Try it
+
+From this checkout with [uv](https://docs.astral.sh/uv/):
+
+```sh
+printf '%s\n' '<foo><bar animal="true">42</bar></foo>' | uv run krang --tree
+```
+
+```text
+0 document
+  1 element foo
+    2 element bar
+      3 attribute animal = "true"
+      4 text = "42"
+```
+
+```sh
+printf '%s\n' '{"foo":{"bar":{"animal":true,"value":42}}}' | uv run krang --tree
+```
+
+```text
+0 document
+  1 object
+    2 object "foo"
+      3 object "bar"
+        4 boolean "animal" = true
+        5 number "value" = 42
+```
+
+Same navigation, different facts. The XML attribute is a string. The JSON
+member is a boolean. Krang doesn't decide that they mean the same thing.
+
+Omit `--tree` for **JSON Lines**: one complete node per line, including the
+document node. Try these against the included examples:
+
+```sh
+uv run krang examples/animals.xml --tree
+uv run krang examples/animals.json | jq 'select(.name == "value") | {parent_id, kind, value}'
+uv run krang examples/record.xml > record.jsonl
+```
+
+With the DuckDB CLI on macOS or Linux, derive a MARC title entirely from the
+shred. [The query](examples/title.sql) finds `245` fields, joins subfields `a`
+and `b` to their own parent, then concatenates their text in document order.
+
+```sh
+uv run krang examples/record.xml | duckdb -list -f examples/title.sql
+# node_id|title
+# 7|Cats : a history /
+```
+
+`jq` and DuckDB are optional consumers. Krang itself has no runtime dependencies
+outside Python 3.11+.
+
+## Install
+
+From a neighboring Python project, `uv add ../krang` installs both the library
+and `uv run krang`. For a standalone command, run `uv tool install .` in this
+checkout. `python -m krang` works in an environment with Krang installed.
+
+## Python
+
+```python
+from pathlib import Path
+from krang import shred
+
+nodes = list(shred(Path("examples/animals.xml")))
+bar_ids = {
+    n.parent_id for n in nodes
+    if n.kind == "attribute" and n.name == "animal" and n.value == "true"
+    and nodes[n.parent_id].name == "bar"
+}
+print([n.value for n in nodes if n.kind == "text" and n.parent_id in bar_ids])
+# ['42'] — not the 99 in the next bar, or the 42 in the note
+```
+
+`shred(source, *, format=None)` accepts literal `str` or `bytes`, a `Path`, or
+an open binary or text stream. Use `Path` for filenames; strings are always
+content. Caller-owned streams stay open. The default detects XML or JSON from
+content, not the file extension. Override with `format="xml"` or `format="json"`
+(`-f xml` or `-f json` in the CLI). Omit the CLI filename or use `-` for stdin.
+
+`shred` yields `Node` objects in preorder. You only need `list()` for random
+access. IDs are contiguous within a document, so a complete list can be
+indexed by `node_id`. Supply your own document ID when combining shreds.
+
+| Field | Meaning |
+|---|---|
+| `node_id`, `parent_id`, `depth` | Document is ID 0 at depth 0, with no parent. |
+| `relationship` | `child`, `attribute`, `member`, `item`, or `None` for the document. |
+| `position` | One-based within the parent and relationship. No position for attributes or the document. |
+| `kind` | `document`; XML `element`, `attribute`, `text`, `comment`, `processing-instruction`; JSON `object`, `array`, `string`, `number`, `boolean`, `null`. |
+| `name` | XML local name, instruction target, or literal JSON member key. Array items are unnamed. |
+| `value` | String, boolean, integer, `Decimal`, or `None`. Check `kind` for JSON null versus a container. |
+| `number_token` | Original JSON number spelling, e.g. `-0` or `1.2300e+400`. |
+| `namespace`, `prefix` | XML namespace URI and source prefix, when present. |
+| `namespace_declarations` | Local bindings on this element only. Empty prefix means default namespace; empty URI unsets it. |
+
+`node.to_dict()` gives a shallow Python row. `node.to_json()` returns the same
+JSON object text the CLI emits. It writes numbers as numbers, with a second,
+textual `number_token` in case a downstream tool rounds them.
+
+### Paths without string parsing
+
+`with_paths` pairs each node with a hashable tuple of `Step` objects. A step
+contains relationship, kind, name, and namespace, not sibling position or
+value. Pass the full ordered iterator; filter **after** computing paths.
+
+```python
+from collections import Counter
+from krang import shred, with_paths
+
+counts = Counter(
+    path for node, path in with_paths(shred('{"x":[42,42,"42"]}'))
+    if node.relationship == "item"
+)
+for path, count in counts.items():
+    print(path[-2].name, path[-1].kind, count)
+# x number 2
+# x string 1
+```
+
+## Boundaries of this version
+
+- XML is read incrementally with Expat. Text, including indentation and tails,
+  is coalesced between markup boundaries, not stripped. Memory includes the
+  open ancestry, a batch of nodes, and the current text run. DTDs are rejected;
+  external entities are never fetched.
+- JSON is decoded **one whole document at a time** with Python's JSON decoder,
+  then walked iteratively. Duplicate keys, order, and empty containers survive.
+  Decoder nesting limits and Python's `Decimal` exponent range apply. A root
+  array is one document, not a batch. JSON Lines is output, not input.
+- Consume the iterator to exhaustion to validate the whole document. Invalid or
+  unsupported documents raise `krang.ShredError`; file errors raise `OSError`.
+  The CLI reports errors on stderr and exits nonzero. Discard partial output on
+  failure; use `set -o pipefail` in shell pipelines.
+
+Run `uv run python -m unittest` to test and `uv build` to build the distribution.

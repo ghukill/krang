@@ -1,0 +1,12 @@
+{
+  "foo": {
+    "bar": [
+      {"animal": true, "value": 42},
+      {"animal": false, "value": 99},
+      {"animal": "true", "value": "42"}
+    ],
+    "other": [null, [], ["cat", "cat"], {}],
+    "a/b": -0,
+    "a": {"b": 1.2300e+400}
+  }
+}
