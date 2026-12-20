@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import Node, ShredError, shred
+from . import Node, ShredError, shred, write_parquet
 
 
 def _display(value: object) -> str:
@@ -36,7 +36,8 @@ def _tree_line(node: Node) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="krang", description="Shred one XML or JSON document into JSON Lines."
+        prog="krang",
+        description="Shred one XML or JSON document (default: JSON Lines).",
     )
     parser.add_argument(
         "file", nargs="?", default="-", help="input file or - for stdin (default)"
@@ -44,24 +45,42 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "-f", "--format", choices=("xml", "json"), help="override input detection"
     )
-    parser.add_argument(
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
         "-t",
         "--tree",
         action="store_true",
         help="show an indented tree instead of JSON Lines",
     )
+    output.add_argument(
+        "--parquet",
+        metavar="PATH",
+        help="write Zstandard-compressed Parquet to PATH or - for stdout (requires krang[parquet])",
+    )
     args = parser.parse_args(argv)
     source = sys.stdin.buffer if args.file == "-" else Path(args.file)
     try:
-        for node in shred(source, format=args.format):
-            print(_tree_line(node) if args.tree else node.to_json())
+        nodes = shred(source, format=args.format)
+        if args.parquet is not None:
+            target = sys.stdout.buffer if args.parquet == "-" else Path(args.parquet)
+            if (
+                isinstance(source, Path)
+                and isinstance(target, Path)
+                and target.exists()
+                and target.samefile(source)
+            ):
+                parser.error("Parquet output must not be the input file")
+            write_parquet(nodes, target)
+        else:
+            for node in nodes:
+                print(_tree_line(node) if args.tree else node.to_json())
         sys.stdout.flush()
     except BrokenPipeError:
         # A consumer like `head` finished early. Avoid a second flush at exit.
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), sys.stdout.fileno())
         return 0
-    except (OSError, ShredError) as exc:
+    except (OSError, ShredError, ImportError) as exc:
         print(f"krang: {args.file}: {exc}", file=sys.stderr)
         return 1
     return 0

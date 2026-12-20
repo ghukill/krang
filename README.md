@@ -36,8 +36,9 @@ printf '%s\n' '{"foo":{"bar":{"animal":true,"value":42}}}' | uv run krang --tree
 Same navigation, different facts. The XML attribute is a string. The JSON
 member is a boolean. Krang doesn't decide that they mean the same thing.
 
-Omit `--tree` for **JSON Lines**: one complete node per line, including the
-document node. Try these against the included examples:
+The default is **JSON Lines**: one complete node per line, including the
+document node. Use `--tree` for inspection or [`--parquet PATH`](#parquet) for
+columnar output. Try these against the included examples:
 
 ```sh
 uv run krang examples/animals.xml --tree
@@ -55,8 +56,8 @@ uv run krang examples/record.xml | duckdb -list -f examples/title.sql
 # 7|Cats : a history /
 ```
 
-`jq` and DuckDB are optional consumers. Krang itself has no runtime dependencies
-outside Python 3.11+.
+`jq` and DuckDB are optional consumers. The parser, JSON Lines and tree output
+need only Python 3.11+. Parquet output uses the optional PyArrow dependency.
 
 ## Install
 
@@ -126,6 +127,44 @@ for path, count in counts.items():
 # x string 1
 ```
 
+## Parquet
+
+Install `krang[parquet]` (e.g. `uv tool install '.[parquet]'` from this checkout),
+or use `uv run --extra parquet` here. `--parquet PATH` writes a file instead of
+printing JSON Lines. Use `--parquet -` for binary stdout. `--format` still
+selects the **input** format.
+
+```sh
+uv run --extra parquet krang examples/record.xml --parquet record.parquet
+printf '%s\n' '["42",42,false,null]' | uv run --extra parquet krang --parquet - > values.parquet
+duckdb -list -c "SELECT node_id, kind, value FROM 'values.parquet' WHERE depth = 2"
+```
+
+The library writes the same `Node` iterator, without a JSON round trip:
+
+```python
+from pathlib import Path
+from krang import shred, write_parquet
+
+write_parquet(shred(Path("examples/record.xml")), "record.parquet")
+```
+
+`write_parquet(nodes, destination, *, row_group_size=100_000)` consumes the
+iterator in batches. Pass one complete shred per file; IDs are document-local.
+It writes Zstandard (level 3), Parquet 2.6 logical types and **2.0 data pages**.
+The file has one row per node in preorder and the same columns as `Node`:
+
+- `value` is UTF-8 text or SQL NULL. Read it with `kind`: strings are unchanged,
+  booleans use `true`/`false`, numbers use their exact `number_token`, and JSON
+  null has `kind = 'null'`. A lone surrogate cannot be encoded and raises
+  `ShredError` rather than silently changing text.
+- `namespace_declarations` is a map of strings to strings, not JSON text.
+
+Output is staged on disk so a late parse error cannot publish a readable partial
+shred. Local files are atomically replaced on success. For an open binary stream
+(including stdout), copying starts after the file is complete; the caller owns
+and closes the stream.
+
 ## Boundaries of this version
 
 - XML is read incrementally with Expat. Text, including indentation and tails,
@@ -141,4 +180,6 @@ for path, count in counts.items():
   The CLI reports errors on stderr and exits nonzero. Discard partial output on
   failure; use `set -o pipefail` in shell pipelines.
 
-Run `uv run python -m unittest` to test and `uv build` to build the distribution.
+Run `uv run --extra parquet python -m unittest` for the full suite, or
+`uv run python -m unittest` for the dependency-free subset. `uv build` builds
+the distribution.

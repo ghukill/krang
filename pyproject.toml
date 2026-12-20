@@ -9,6 +9,9 @@ authors = [
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+parquet = ["pyarrow>=20"]
+
 [project.scripts]
 krang = "krang.cli:main"
 
