@@ -14,6 +14,7 @@ html = ["html5lib>=1.1"]
 yaml = ["pyyaml>=6"]
 toml = ["tomlkit>=0.15.3,<0.16"]
 parquet = ["pyarrow>=20"]
+duckdb = ["duckdb>=1.4"]
 
 [project.scripts]
 krang = "krang.cli:main"

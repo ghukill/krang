@@ -12,18 +12,7 @@ from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
 from ._model import Node, ShredError
-
-
-def _value(node: Node) -> str | None:
-    # Parquet needs one physical type for XML text and every JSON scalar. Use
-    # kind to interpret it, and never round or normalize a JSON number.
-    if node.number_token is not None:
-        return node.number_token
-    if node.value is None or isinstance(node.value, str):
-        return node.value
-    if isinstance(node.value, bool):
-        return "true" if node.value else "false"
-    return str(node.value)
+from ._output import staged_file, text_value
 
 
 def write_parquet(
@@ -42,18 +31,13 @@ def write_parquet(
 
     # A writer can finalize a readable prefix even when parsing failed. Stage
     # the file beside the destination (or in temp storage for a binary sink).
-    parent = None
     if isinstance(destination, (str, PathLike)):
-        path = Path(destination)
-        if path.exists() and not path.is_file():
-            raise OSError(f"Not a regular file: {path}")
-        parent = path.parent
-    with TemporaryDirectory(dir=parent) as tmp:
-        staged = Path(tmp) / "nodes.parquet"
-        _write_file(nodes, staged, row_group_size)
-        if isinstance(destination, (str, PathLike)):
-            staged.replace(destination)
-        else:
+        with staged_file(Path(destination)) as staged:
+            _write_file(nodes, staged, row_group_size)
+    else:
+        with TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "nodes.parquet"
+            _write_file(nodes, staged, row_group_size)
             with staged.open("rb") as src:
                 copyfileobj(src, destination)
 
@@ -84,7 +68,9 @@ def _write_file(nodes: Iterable[Node], path: Path, row_group_size: int) -> None:
             ("namespace_declarations", pa.map_(text, text)),
         ]
     )
-    getters = [_value if name == "value" else attrgetter(name) for name in schema.names]
+    getters = [
+        text_value if name == "value" else attrgetter(name) for name in schema.names
+    ]
     iterator = iter(nodes)
     try:
         with pq.ParquetWriter(

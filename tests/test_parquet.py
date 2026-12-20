@@ -114,6 +114,14 @@ class TestParquet(unittest.TestCase):
                 table = file.read()
             self.assertEqual(table["value"].to_pylist(), [None, None, "title"])
             self.assertEqual(table, pq.read_table(target))
+            target.unlink()
+            result = cli(source, "-o", target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(result.stdout)
+            self.assertEqual(table, pq.read_table(target))
+            pipe = cli(source, "--to", "parquet")
+            self.assertEqual(pipe.returncode, 0, pipe.stderr)
+            self.assertEqual(table, pq.read_table(io.BytesIO(pipe.stdout)))
 
     def test_cli_reports_errors_without_binary_output(self):
         for data in [b"<x>", b'"\\ud800"', b'{"\\ud800":true}']:

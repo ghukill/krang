@@ -9,7 +9,7 @@ from dataclasses import dataclass, fields
 from decimal import Decimal
 from typing import Literal, NamedTuple
 
-Format = Literal["xml", "json", "csv", "html", "yaml", "toml"]
+Format = Literal["xml", "json", "csv", "tsv", "html", "yaml", "toml"]
 Kind = Literal[
     "document",
     "doctype",

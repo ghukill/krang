@@ -26,6 +26,13 @@ class TestFormats(unittest.TestCase):
             with self.assertRaises(ShredError):
                 list(shred(invalid, format="csv"))
 
+    def test_tsv_preserves_tabs_and_quoted_multiline_fields(self):
+        source = 'a\tb\t\r\n"a\tb"\t"c\r\nd"\t,e'
+        cells = [n.value for n in shred(source, format="tsv") if n.kind == "string"]
+        self.assertEqual(cells, ["a", "b", "", "a\tb", "c\r\nd", ",e"])
+        with self.assertRaisesRegex(ShredError, "TSV"):
+            list(shred('"unfinished', format="tsv"))
+
     def test_optional_parsers_report_install_hint(self):
         with patch.dict(
             "sys.modules", {"yaml": None, "html5lib": None, "tomlkit": None}
@@ -40,6 +47,7 @@ class TestFormats(unittest.TestCase):
     def test_cli_matches_api(self):
         cases: list[tuple[Format, str | None, bytes]] = [
             ("csv", None, b'one,two\n"a,b",\n'),
+            ("tsv", None, b'one\ttwo\n"a\tb"\t\n'),
             ("html", "html5lib", b"<p>hello<br>there"),
             ("yaml", "yaml", b"name: &a one\nname: *a"),
             ("toml", "tomlkit", b"[things]\nx=0xFE"),

@@ -6,7 +6,7 @@ from itertools import chain
 from os import PathLike
 from typing import Protocol, cast, get_args
 
-from ._csv import parse_csv
+from ._csv import parse_csv, parse_tsv
 from ._embedded import Rule, decode, index_rules
 from ._html import parse_html
 from ._json import parse_json
@@ -23,6 +23,7 @@ class _Reader(Protocol):
 Source = str | bytes | PathLike | _Reader
 _TEXT_PARSERS = {
     "csv": parse_csv,
+    "tsv": parse_tsv,
     "html": parse_html,
     "toml": parse_toml,
     "yaml": parse_yaml,

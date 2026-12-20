@@ -1,6 +1,6 @@
 # Krang
 
-Shred one XML, JSON, CSV, HTML, YAML or TOML document into a stream of nodes.
+Shred one XML, JSON, CSV, TSV, HTML, YAML or TOML document into a stream of nodes.
 No schema, field mapping or database required. Each occurrence gets a parent
 pointer, so you can ask new questions later without parsing a flattened key or
 reopening the document. A string containing another document? [Shred it in
@@ -11,7 +11,7 @@ place](#embedded-documents) without losing the original value.
 From this checkout with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-printf '%s\n' '<foo><bar animal="true">42</bar></foo>' | uv run krang --tree
+printf '%s\n' '<foo><bar animal="true">42</bar></foo>' | uv run krang --to tree
 ```
 
 ```text
@@ -23,7 +23,7 @@ printf '%s\n' '<foo><bar animal="true">42</bar></foo>' | uv run krang --tree
 ```
 
 ```sh
-printf '%s\n' '{"foo":{"bar":{"animal":true,"value":42}}}' | uv run krang --tree
+printf '%s\n' '{"foo":{"bar":{"animal":true,"value":42}}}' | uv run krang --to tree
 ```
 
 ```text
@@ -38,15 +38,41 @@ printf '%s\n' '{"foo":{"bar":{"animal":true,"value":42}}}' | uv run krang --tree
 Same navigation, different facts. The XML attribute is a string. The JSON
 member is a boolean. Krang doesn't decide that they mean the same thing.
 
-The default is **JSON Lines**: one complete node per line, including the
-document node. Use `--tree` for inspection or [`--parquet PATH`](#parquet) for
-columnar output. Try these against the included examples:
+## Command line
+
+By default, `krang` reads stdin and writes **JSON Lines** to stdout: one
+complete node per line, including the document node. Use a path to read or
+write a file and `--from` / `--to` to specify formats independently.
 
 ```sh
-uv run krang examples/animals.xml --tree
+uv run krang examples/animals.xml --to tree
 uv run krang examples/animals.json | jq 'select(.name == "value") | {parent_id, kind, value}'
-uv run krang examples/record.xml > record.jsonl
+uv run krang examples/record.xml -o record.csv
+uv run krang -i examples/animals.json -f json -t tsv -o -
+uv run --extra parquet krang examples/record.xml -o record.parquet
+uv run --extra duckdb krang examples/record.xml -o record.duckdb
 ```
+
+| | Input | Output |
+|---|---|---|
+| Path | `INPUT` or `-i, --input PATH` | `-o, --output PATH` |
+| Format | `-f, --from FORMAT` | `-t, --to FORMAT` |
+| Omitted path or `-` | stdin | stdout (except DuckDB) |
+| Formats | `xml`, `json`, `csv`, `tsv`, `html`, `yaml`, `toml`, `auto` | `jsonl`, `csv`, `tsv`, `parquet`, `duckdb`, `tree` |
+
+Explicit formats win. Otherwise the CLI uses the final file extension,
+case-insensitively (`.htm` and `.yml` also work). Without a recognized
+extension, input detection distinguishes XML from JSON and output defaults to
+JSON Lines. `--from auto` forces content detection regardless of extension.
+
+`--format`, `--tree` and `--parquet PATH` still work as aliases for `--from`,
+`--to tree` and `--to parquet -o PATH`. A bare `-t` still means tree unless
+followed by an output format name.
+
+File outputs are staged beside the destination and published only on success.
+They replace existing files **except DuckDB**, which requires a new path.
+Don't use the input or rules file as the output. Text sent to stdout streams
+as nodes arrive and can be partial on failure; check the exit status.
 
 With the DuckDB CLI on macOS or Linux, derive a MARC title entirely from the
 shred. [The query](examples/title.sql) finds `245` fields, joins subfields `a`
@@ -58,8 +84,9 @@ uv run krang examples/record.xml | duckdb -list -f examples/title.sql
 # 7|Cats : a history /
 ```
 
-`jq` and DuckDB are optional consumers. XML, JSON, CSV, JSON Lines output and
-the tree display need only Python 3.11+. Other readers and Parquet are optional.
+`jq` and the DuckDB CLI are optional consumers. XML, JSON, CSV, TSV, JSON Lines
+output and the tree display need only Python 3.11+. Other readers, Parquet
+and DuckDB output are optional.
 
 ## Install
 
@@ -69,16 +96,16 @@ checkout. `python -m krang` works in an environment with Krang installed.
 
 ## Input formats
 
-Only XML and JSON are auto-detected. For the others, select `format=` in Python
-or `-f` on the CLI. File extensions don't change detection. CSV, HTML, YAML and
-TOML inputs are read in full; byte input for these formats must be UTF-8 (an
-initial BOM is accepted).
+The Python API detects XML and JSON from content, never file extensions.
+For other inputs use `format=` in Python or a recognized extension or `-f` on
+the CLI. CSV, TSV, HTML, YAML and TOML inputs are read in full; byte input for
+these formats must be UTF-8 (an initial BOM is accepted).
 
 | Format | Install | Node representation |
 |---|---|---|
 | `xml` | Base | Elements, attributes and mixed content, including namespaces. |
 | `json` | Base | Objects, arrays and typed values, including duplicate keys. |
-| `csv` | Base | An array of rows, each an array of strings. Python's strict CSV reader, comma delimiter. No header inference, padding, trimming or type conversion. |
+| `csv`, `tsv` | Base | An array of rows, each an array of strings. Python's strict CSV reader, comma or tab delimiter respectively. No header inference, padding, trimming or type conversion. |
 | `html` | `krang[html]` | html5lib's HTML5 tree, including implied elements, comments, SVG namespaces and a `doctype` node with optional `publicId` and `systemId` attributes. No scripts run or resources fetched. |
 | `yaml` | `krang[yaml]` | PyYAML events for one document. `mapping` holds ordered `pair` items with separate `key` and `value` children. Sequences are arrays. `scalar` values are strings; explicit tags, anchors and scalar styles are attributes. `alias` stores the anchor name. No type inference, alias expansion, merges or object construction. |
 | `toml` | `krang[toml]` | TOMLKit tables and arrays in source order, strings and booleans, plus `toml-integer`, `toml-float`, `toml-date`, `toml-time` and `toml-datetime` with literal text values. Dotted keys can produce repeated table occurrences rather than a merged dictionary. |
@@ -87,10 +114,11 @@ These are parser results, not a source round trip. HTML recovers from markup
 errors and can insert or move elements. YAML and TOML comments aren't nodes.
 
 ```sh
-printf 'id,id\n007,\n' | uv run krang -f csv --tree
-printf '<p>before<br>after' | uv run --extra html krang -f html --tree
-printf 'x: &a [yes, *a]\n' | uv run --extra yaml krang -f yaml --tree
-printf 'size = 1_000\n' | uv run --extra toml krang -f toml --tree
+printf 'id,id\n007,\n' | uv run krang -f csv -t tree
+printf 'id\tname\n007\tCats\n' | uv run krang -f tsv -t tree
+printf '<p>before<br>after' | uv run --extra html krang -f html -t tree
+printf 'x: &a [yes, *a]\n' | uv run --extra yaml krang -f yaml -t tree
+printf 'size = 1_000\n' | uv run --extra toml krang -f toml -t tree
 ```
 
 ## Python
@@ -195,7 +223,7 @@ The CLI takes a JSON array of the same rules, using arrays for tuples and
 also shreds JSON inside a `script` in the HTML head:
 
 ```sh
-uv run --extra html krang examples/embedded.json --embedded examples/embedded-rules.json --tree
+uv run --extra html krang examples/embedded.json --embedded examples/embedded-rules.json --to tree
 ```
 
 Each embedded parse is buffered until complete. Empty payloads, decoding
@@ -204,16 +232,50 @@ partial subtree**. Supply `on_skip=lambda node_id, reason: ...` for diagnostics;
 the CLI reports skips on stderr. Configuration errors, missing extras and
 outer-document errors are **not** skipped.
 
+## CSV and TSV output
+
+`krang data.csv -o nodes.tsv` shreds the input rows and cells into **nodes**;
+it doesn't just change the delimiter. Both writers emit a header with the
+`Node` fields, then one row per node in preorder. Fields use CSV quoting
+(including doubled quotes), with comma or tab separators and CRLF row endings.
+
+- As in Parquet, `value` uses the exact number token, lowercase `true`/`false`,
+  or the original text. Namespace declarations are JSON objects in one cell.
+- A missing field is `\N`; an empty string stays empty. A string starting with
+  a backslash gets one extra leading backslash. After CSV parsing, decode an
+  exact `\N` as null, then remove one backslash from any doubled leading pair.
+
+`write_csv(nodes, destination)` and `write_tsv(nodes, destination)` accept paths
+or open text streams (use `newline=""`). Caller-owned streams stay open.
+
+## DuckDB
+
+Install `krang[duckdb]` or use `uv run --extra duckdb`. The writer creates a
+**new** database with one `nodes` table, using the same columns and value
+representation as [Parquet](#parquet), including a map for namespace declarations.
+Use `ORDER BY node_id` to read document order. No stdout, append or overwrite.
+
+```sh
+uv run --extra duckdb krang examples/animals.xml -o animals.duckdb
+duckdb -readonly animals.duckdb -c "SELECT node_id, parent_id, value FROM nodes WHERE name = 'animal' ORDER BY node_id"
+```
+
+```python
+from pathlib import Path
+from krang import shred, write_duckdb
+
+write_duckdb(shred(Path("examples/record.xml")), "nodes.duckdb")
+```
+
 ## Parquet
 
 Install `krang[parquet]` (e.g. `uv tool install '.[parquet]'` from this checkout),
-or use `uv run --extra parquet` here. `--parquet PATH` writes a file instead of
-printing JSON Lines. Use `--parquet -` for binary stdout. `--format` still
-selects the **input** format.
+or use `uv run --extra parquet` here. Use `--to parquet` without an output path
+for binary stdout.
 
 ```sh
-uv run --extra parquet krang examples/record.xml --parquet record.parquet
-printf '%s\n' '["42",42,false,null]' | uv run --extra parquet krang --parquet - > values.parquet
+uv run --extra parquet krang examples/record.xml -o record.parquet
+printf '%s\n' '["42",42,false,null]' | uv run --extra parquet krang --to parquet > values.parquet
 duckdb -list -c "SELECT node_id, kind, value FROM 'values.parquet' WHERE depth = 2"
 ```
 
