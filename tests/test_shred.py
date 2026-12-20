@@ -195,7 +195,7 @@ class TestCommonModel(unittest.TestCase):
             self.assertEqual(list(shred(io.StringIO(data))), expected)
         self.assertEqual(list(shred("true", format="json"))[-1].value, True)
         with self.assertRaises(ValueError):
-            list(shred("true", format="yaml"))  # ty: ignore[invalid-argument-type]
+            list(shred("true", format="unknown"))  # ty: ignore[invalid-argument-type]
 
     def test_invalid_documents_do_not_finish_normally(self):
         for data in [

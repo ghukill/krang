@@ -1,0 +1,21 @@
+[
+  {
+    "path": [
+      ["child", "object", null, null],
+      ["member", "string", "html_base64", null]
+    ],
+    "handlers": ["base64"],
+    "format": "html",
+    "nested": [
+      {
+        "path": [
+          ["child", "element", "html", "http://www.w3.org/1999/xhtml"],
+          ["child", "element", "head", "http://www.w3.org/1999/xhtml"],
+          ["child", "element", "script", "http://www.w3.org/1999/xhtml"],
+          ["child", "text", null, null]
+        ],
+        "format": "json"
+      }
+    ]
+  }
+]

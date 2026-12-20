@@ -1,7 +1,7 @@
 [project]
 name = "krang"
 version = "0.1.0"
-description = "Shred XML and JSON documents into a common stream of queryable nodes"
+description = "Shred structured documents into an ordered stream of queryable nodes"
 readme = "README.md"
 authors = [
     { name = "Graham Hukill", email = "ghukill@gmail.com" }
@@ -10,6 +10,9 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
+html = ["html5lib>=1.1"]
+yaml = ["pyyaml>=6"]
+toml = ["tomlkit>=0.15.3,<0.16"]
 parquet = ["pyarrow>=20"]
 
 [project.scripts]

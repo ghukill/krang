@@ -1,13 +1,19 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import replace
 from itertools import chain
 from os import PathLike
-from typing import Literal, Protocol, cast
+from typing import Protocol, cast, get_args
 
+from ._csv import parse_csv
+from ._embedded import Rule, decode, index_rules
+from ._html import parse_html
 from ._json import parse_json
-from ._model import Node, ShredError
+from ._model import Format, Node, ShredError, Step, with_paths
+from ._toml import parse_toml
 from ._xml import parse_xml
+from ._yaml import parse_yaml
 
 
 class _Reader(Protocol):
@@ -15,7 +21,13 @@ class _Reader(Protocol):
 
 
 Source = str | bytes | PathLike | _Reader
-Format = Literal["xml", "json"]
+_TEXT_PARSERS = {
+    "csv": parse_csv,
+    "html": parse_html,
+    "toml": parse_toml,
+    "yaml": parse_yaml,
+}
+_Skip = Callable[[int, str], None]
 _CHUNK_SIZE = 64 * 1024
 
 
@@ -60,27 +72,101 @@ def _detect(chunks: Iterator[bytes | str]) -> tuple[Format, Iterator[bytes | str
     raise ShredError("empty document")
 
 
-def shred(source: Source, *, format: Format | None = None) -> Iterator[Node]:
-    """Yield nodes in preorder for one document, starting with document node 0.
-
-    Strings and bytes are literal documents. Use a pathlib.Path for a filename
-    or pass an open binary or text stream. Caller-owned streams stay open.
-    Format is detected from content unless specified as 'xml' or 'json'.
-    Consume to exhaustion to check for errors, including trailing input.
-    """
-    if isinstance(source, PathLike):
-        with open(source, "rb") as stream:
-            yield from shred(stream, format=format)
-        return
-
+def _document(source: str | bytes | _Reader, format: Format | None) -> Iterator[Node]:
     chunks = _chunks(source)
     if format is None:
         format, chunks = _detect(chunks)
-    elif format not in ("xml", "json"):
-        raise ValueError("format must be 'xml' or 'json'")
+    elif format not in get_args(Format):
+        raise ValueError(f"unknown format: {format!r}")
 
     yield Node(0, None, None, None, 0, "document")
     if format == "xml":
         yield from parse_xml(chunks)
-    else:
+    elif format == "json":
         yield from parse_json(_read_all(chunks))
+    else:
+        data = _read_all(chunks)
+        try:
+            text = (
+                data.decode("utf-8-sig")
+                if isinstance(data, bytes)
+                else data.removeprefix("\ufeff")
+            )
+        except UnicodeDecodeError as exc:
+            raise ShredError(f"invalid UTF-8 for {format}: {exc}") from exc
+        yield from _TEXT_PARSERS[format](text)
+
+
+def _expand(
+    nodes: Iterable[Node],
+    rules: dict[tuple[Step, ...], Rule],
+    on_skip: _Skip | None,
+    parent: Node | None = None,
+) -> Iterator[Node]:
+    # Each parser numbers a local preorder. Only the open ancestry is needed
+    # to rebase parent links after inserting a variable number of descendants.
+    ids: list[int] = []
+    next_id = parent.node_id + 1 if parent else 0
+    base_depth = parent.depth + 1 if parent else 0
+    for node, path in with_paths(nodes):
+        del ids[node.depth :]
+        if parent and node.depth == 0:
+            current = replace(
+                node,
+                node_id=next_id,
+                parent_id=parent.node_id,
+                relationship="embedded",
+                position=1,
+                depth=base_depth,
+            )
+        elif node.node_id != next_id:
+            current = replace(
+                node, node_id=next_id, parent_id=ids[-1], depth=base_depth + node.depth
+            )
+        else:
+            current = node
+        yield current
+        ids.append(next_id)
+        next_id += 1
+        rule = rules.get(path)
+        if not rule or not isinstance(current.value, str):
+            continue
+        try:
+            # Don't publish a prefix if the last byte invalidates this child.
+            data = decode(current.value, rule.handlers)
+            parsed = list(_document(data, rule.format))
+        except ShredError as exc:
+            if on_skip is not None:
+                on_skip(current.node_id, str(exc))
+            continue
+        for child in _expand(parsed, index_rules(rule.nested), on_skip, current):
+            yield child
+            next_id = child.node_id + 1
+        del parsed
+
+
+def shred(
+    source: Source,
+    *,
+    format: Format | None = None,
+    embedded: Iterable[Rule] = (),
+    on_skip: _Skip | None = None,
+) -> Iterator[Node]:
+    """Yield a single preorder starting with document node 0.
+
+    Strings and bytes are literal documents. Pass a Path or an open stream for
+    files. Auto-detection distinguishes only XML and JSON. Explicit embedded
+    rules retain the original scalar and insert a child document on success.
+    On an invalid embedding, call on_skip(node_id, reason) if supplied.
+    Consume to exhaustion: errors in the outer document are never skipped.
+    """
+    if isinstance(source, PathLike):
+        with open(source, "rb") as stream:
+            yield from shred(stream, format=format, embedded=embedded, on_skip=on_skip)
+        return
+    rules = index_rules(embedded)
+    nodes = _document(source, format)
+    if rules:
+        yield from _expand(nodes, rules, on_skip)
+    else:
+        yield from nodes

@@ -1,0 +1,151 @@
+import io
+import json
+import unittest
+from importlib.util import find_spec
+from unittest.mock import patch
+
+from krang import Format, ShredError, shred
+from tests.test_cli import cli
+
+
+class TestFormats(unittest.TestCase):
+    def test_csv_is_positional_and_lossless_for_cell_values(self):
+        source = io.BytesIO(
+            b'\xef\xbb\xbfid,id,notes\r\n007,,"a\r\nb"\r\n\r\n last \r\n'
+        )
+        nodes = list(shred(source, format="csv"))
+        self.assertFalse(source.closed)
+        rows = [n for n in nodes if n.parent_id == 1]
+        self.assertEqual([r.position for r in rows], [1, 2, 3, 4])
+        self.assertEqual(
+            [[n.value for n in nodes if n.parent_id == r.node_id] for r in rows],
+            [["id", "id", "notes"], ["007", "", "a\r\nb"], [], [" last "]],
+        )
+        self.assertTrue(all(n.kind in ("array", "string") for n in nodes[1:]))
+        for invalid in (b'good\n"unfinished', b"\xff"):
+            with self.assertRaises(ShredError):
+                list(shred(invalid, format="csv"))
+
+    def test_optional_parsers_report_install_hint(self):
+        with patch.dict(
+            "sys.modules", {"yaml": None, "html5lib": None, "tomlkit": None}
+        ):
+            for fmt in ("html", "yaml", "toml"):
+                with (
+                    self.subTest(fmt=fmt),
+                    self.assertRaisesRegex(ImportError, rf"krang\[{fmt}\]"),
+                ):
+                    list(shred("example", format=fmt))
+
+    def test_cli_matches_api(self):
+        cases: list[tuple[Format, str | None, bytes]] = [
+            ("csv", None, b'one,two\n"a,b",\n'),
+            ("html", "html5lib", b"<p>hello<br>there"),
+            ("yaml", "yaml", b"name: &a one\nname: *a"),
+            ("toml", "tomlkit", b"[things]\nx=0xFE"),
+        ]
+        for fmt, package, data in cases:
+            if package and not find_spec(package):
+                continue
+            with self.subTest(fmt=fmt):
+                result = cli("-f", fmt, data=data)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    [json.loads(row) for row in result.stdout.splitlines()],
+                    [n.to_dict() for n in shred(data, format=fmt)],
+                )
+
+    @unittest.skipUnless(find_spec("html5lib"), "requires krang[html]")
+    def test_html5_tree_not_xml(self):
+        html = (
+            '<!DOCTYPE html SYSTEM "unused"><!--before--><p>a &amp; b<br>after'
+            '<gcse:search></gcse:search><svg xmlns:xlink="http://www.w3.org/1999/xlink">'
+            '<use xlink:href="#a"/></svg>'
+        )
+        nodes = list(shred(html, format="html"))
+        self.assertEqual(
+            [n.name for n in nodes if n.kind == "element"],
+            ["html", "head", "body", "p", "br", "gcse:search", "svg", "use"],
+        )
+        self.assertEqual(
+            (nodes[1].kind, nodes[2].name, nodes[2].value),
+            ("doctype", "systemId", "unused"),
+        )
+        self.assertEqual((nodes[3].kind, nodes[3].value), ("comment", "before"))
+        self.assertEqual(
+            [n.value for n in nodes if n.kind == "text"], ["a & b", "after"]
+        )
+        self.assertEqual(nodes[4].namespace, "http://www.w3.org/1999/xhtml")
+        self.assertEqual(nodes[-2].namespace, "http://www.w3.org/2000/svg")
+        self.assertEqual(
+            nodes[-3].namespace_declarations, {"xlink": nodes[-1].namespace}
+        )
+        self.assertEqual((nodes[-1].prefix, nodes[-1].name), ("xlink", "href"))
+        self.assertEqual(list(shred("<!doctype>", format="html"))[1].kind, "doctype")
+        with self.assertRaises(ShredError):
+            list(shred(html))  # Still XML by default, never HTML recovery.
+
+    @unittest.skipUnless(find_spec("yaml"), "requires krang[yaml]")
+    def test_yaml_events_not_constructed_objects(self):
+        nodes = list(
+            shred(
+                'key: &a [yes, *a]\nkey: !!str "007"\n? [a, b]\n: !custom other',
+                format="yaml",
+            )
+        )
+        pairs = [n for n in nodes if n.kind == "pair"]
+        self.assertEqual([n.position for n in pairs], [1, 2, 3])
+        for pair in pairs:
+            self.assertEqual(
+                [
+                    (n.relationship, n.position)
+                    for n in nodes
+                    if n.parent_id == pair.node_id
+                ],
+                [("key", 1), ("value", 1)],
+            )
+        self.assertEqual(
+            [n.value for n in nodes if n.relationship == "key"], ["key", "key", None]
+        )
+        self.assertEqual([n.value for n in nodes if n.kind == "alias"], ["a"])
+        self.assertEqual([n.value for n in nodes if n.name == "anchor"], ["a"])
+        self.assertEqual(
+            [n.value for n in nodes if n.name == "tag"],
+            ["tag:yaml.org,2002:str", "!custom"],
+        )
+        self.assertEqual(
+            [n.value for n in nodes if n.kind == "scalar"],
+            ["key", "yes", "key", "007", "a", "b", "other"],
+        )
+        for bad in ("", "a: [", "a: b\n---\nc: d"):
+            with self.assertRaises(ShredError):
+                list(shred(bad, format="yaml"))
+
+    @unittest.skipUnless(find_spec("tomlkit"), "requires krang[toml]")
+    def test_toml_literals_and_table_occurrences(self):
+        data = (
+            'a.x = 0xFF\n"a.x" = 1.20\na.y = 1_000\n'
+            "[[t]]\nat = 2020-12-20T00:00:00.123456789Z\n"
+            '[[t]]\nitems = [true, nan, {k="v"}, 12:00:00, 2020-12-20]\n'
+        )
+        nodes = list(shred(data, format="toml"))
+        self.assertEqual(
+            [n.name for n in nodes if n.parent_id == 1], ["a", "a.x", "a", "t"]
+        )
+        self.assertEqual(
+            [(n.kind, n.value) for n in nodes if n.kind.startswith("toml-")],
+            [
+                ("toml-integer", "0xFF"),
+                ("toml-float", "1.20"),
+                ("toml-integer", "1_000"),
+                ("toml-datetime", "2020-12-20T00:00:00.123456789Z"),
+                ("toml-float", "nan"),
+                ("toml-time", "12:00:00"),
+                ("toml-date", "2020-12-20"),
+            ],
+        )
+        self.assertEqual([n.value for n in nodes if n.kind == "boolean"], [True])
+        for n in nodes:
+            self.assertEqual(json.loads(n.to_json()), n.to_dict())
+        with self.assertRaises(ShredError):
+            list(shred("x=1\nx=2", format="toml"))

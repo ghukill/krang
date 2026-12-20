@@ -1,7 +1,17 @@
-"""Shred a single XML or JSON document into addressable occurrences."""
+"""Shred a structured document into addressable occurrences."""
 
-from ._model import Node, ShredError, Step, with_paths
+from ._embedded import Rule
+from ._model import Format, Node, ShredError, Step, with_paths
 from ._parquet import write_parquet
 from ._shred import shred
 
-__all__ = ["Node", "ShredError", "Step", "shred", "with_paths", "write_parquet"]
+__all__ = [
+    "Format",
+    "Node",
+    "Rule",
+    "ShredError",
+    "Step",
+    "shred",
+    "with_paths",
+    "write_parquet",
+]

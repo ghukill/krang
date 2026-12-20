@@ -1,0 +1,234 @@
+import base64
+import io
+import json
+import tarfile
+import unittest
+import zipfile
+from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from krang import Rule, ShredError, Step, shred, with_paths, write_parquet
+from tests.test_cli import cli
+
+FIELD = (Step("child", "object", None, None), Step("member", "string", "data", None))
+
+
+def encoded(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+class TestEmbedded(unittest.TestCase):
+    def test_repeat_missing_skip_and_preorder(self):
+        # The second embedded XML emits a valid-looking prefix across a chunk
+        # boundary. Neither the prefix nor its reserved IDs may leak out.
+        bad = "<p>" + "x" * 70_000 + "</p>junk"
+        source = '{"data":"<a/>","data":"' + bad + '","data":null,"data":"<b/>"}'
+        errors = []
+        rule = Rule(FIELD, "xml")
+        nodes = list(
+            shred(
+                source, embedded=[rule], on_skip=lambda i, msg: errors.append((i, msg))
+            )
+        )
+        self.assertEqual(
+            [(n.node_id, n.parent_id, n.kind, n.position) for n in nodes],
+            [
+                (0, None, "document", None),
+                (1, 0, "object", 1),
+                (2, 1, "string", 1),
+                (3, 2, "document", 1),
+                (4, 3, "element", 1),
+                (5, 1, "string", 2),
+                (6, 1, "null", 3),
+                (7, 1, "string", 4),
+                (8, 7, "document", 1),
+                (9, 8, "element", 1),
+            ],
+        )
+        self.assertEqual(nodes[5].value, bad)
+        self.assertEqual([i for i, _ in errors], [5])
+        self.assertEqual(
+            [p for n, p in with_paths(nodes) if n.name == "b"],
+            [
+                (
+                    *FIELD,
+                    Step("embedded", "document", None, None),
+                    Step("child", "element", "b", None),
+                )
+            ],
+        )
+        self.assertEqual(list(shred("{}", embedded=[rule])), list(shred("{}")))
+        with self.assertRaises(ShredError):
+            list(shred("<a/>junk", embedded=[rule]))
+
+    def test_nested_rule_local_paths_and_siblings(self):
+        inner = '{"data":"%3Cr%3E+%3C/r%3E","data":"%ZZ","n":-0}'
+        value = encoded(inner.encode())
+        rule = Rule(FIELD, "json", ("base64",), (Rule(FIELD, "xml", ("url",)),))
+        errors = []
+        nodes = list(
+            shred(
+                json.dumps({"data": value, "after": [1]}),
+                embedded=[rule],
+                on_skip=lambda i, msg: errors.append(i),
+            )
+        )
+        self.assertEqual(nodes[2].value, value)
+        self.assertEqual([n.node_id for n in nodes if n.kind == "document"], [0, 3, 6])
+        self.assertEqual(nodes[8].value, "+")
+        self.assertEqual(errors, [9])
+        self.assertEqual((nodes[10].parent_id, nodes[10].number_token), (4, "-0"))
+        self.assertEqual((nodes[11].parent_id, nodes[12].parent_id), (1, 11))
+        for i, (node, path) in enumerate(with_paths(nodes)):
+            self.assertEqual(node.node_id, i)
+            self.assertEqual(len(path), node.depth)
+            if node.parent_id is not None:
+                self.assertEqual(nodes[node.parent_id].depth + 1, node.depth)
+
+    def test_xml_attribute_matches_namespace_not_prefix(self):
+        path = (
+            Step("child", "element", "r", "urn:a"),
+            Step("attribute", "attribute", "x", None),
+        )
+        data = '<p:r xmlns:p="urn:a" x="false"><r x="true"/>tail</p:r>'
+        nodes = list(shred(data, embedded=[Rule(path, "json")]))
+        self.assertEqual([n.value for n in nodes if n.kind == "boolean"], [False])
+        self.assertEqual((nodes[-1].parent_id, nodes[-1].position), (1, 2))
+
+    def test_archive_selection_and_rejection(self):
+        for kind in ("zip", "tar"):
+            buf = io.BytesIO()
+            if kind == "zip":
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("other", b"no")
+                    z.writestr("record", b"[true]")
+            else:
+                with tarfile.open(fileobj=buf, mode="w") as tar:
+                    entry = tarfile.TarInfo("record")
+                    entry.size = 6
+                    tar.addfile(entry, io.BytesIO(b"[true]"))
+                    link = tarfile.TarInfo("other")
+                    link.type = tarfile.SYMTYPE
+                    link.linkname = "record"
+                    tar.addfile(link)
+            value = encoded(buf.getvalue())
+            with self.subTest(kind=kind):
+                for member, success in (
+                    ("record", True),
+                    ("missing", False),
+                    ("other", False),
+                ):
+                    rule = Rule(FIELD, "json", ("base64", (kind, member)))
+                    rows = list(shred(json.dumps({"data": value}), embedded=[rule]))
+                    self.assertEqual(len(rows), 6 if success else 3)
+                    if success:
+                        self.assertIs(rows[-1].value, True)
+
+    def test_empty_corrupt_and_oversized_payloads(self):
+        with patch("krang._embedded._LIMIT", 8):
+            for value in ("", "???", encoded(b"<too-large/>")):
+                data = json.dumps({"data": value})
+                self.assertEqual(
+                    list(shred(data, embedded=[Rule(FIELD, "xml", ("base64",))])),
+                    list(shred(data)),
+                )
+
+    def test_new_readers_skip_bad_occurrences_and_resume(self):
+        cases = [
+            (Rule(FIELD, "csv"), 'first\n"unclosed', "id,id"),
+        ]
+        if find_spec("yaml"):
+            cases.append((Rule(FIELD, "yaml"), r'"\U00110000"', "key: &ref [1, *ref]"))
+        if find_spec("tomlkit"):
+            cases.append((Rule(FIELD, "toml"), "a=1\na=2", "a=0xFF"))
+        for rule, bad, good in cases:
+            with self.subTest(format=rule.format):
+                data = (
+                    '{"data":' + json.dumps(bad) + ',"data":' + json.dumps(good) + "}"
+                )
+                errors = []
+                nodes = list(
+                    shred(
+                        data,
+                        embedded=[rule],
+                        on_skip=lambda i, msg, errors=errors: errors.append(i),
+                    )
+                )
+                self.assertEqual(errors, [2])
+                self.assertEqual((nodes[2].value, nodes[3].value), (bad, good))
+                self.assertEqual((nodes[4].kind, nodes[4].parent_id), ("document", 3))
+
+    def test_configuration_and_missing_dependency_are_not_bad_data(self):
+        with self.assertRaises(ValueError):
+            Rule((), "json")
+        with self.assertRaises(ValueError):
+            Rule(FIELD, "csv", ("unknown",))  # ty: ignore[invalid-argument-type]
+        rule = Rule(FIELD, "html")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            list(shred("{}", embedded=[rule, rule]))
+        with (
+            patch.dict("sys.modules", {"html5lib": None}),
+            self.assertRaises(ImportError),
+        ):
+            list(shred('{"data":"<p>hello"}', embedded=[rule]))
+
+    @unittest.skipUnless(find_spec("html5lib"), "requires krang[html]")
+    def test_html_script_contains_json(self):
+        ns = "http://www.w3.org/1999/xhtml"
+        path = tuple(
+            Step("child", "element", name, ns) for name in ("html", "head", "script")
+        ) + (Step("child", "text", None, None),)
+        rule = Rule(FIELD, "html", ("base64",), (Rule(path, "json"),))
+        value = encoded(b'<script>{"n":1.00}</script><p>still here')
+        nodes = list(shred(json.dumps({"data": value}), embedded=[rule]))
+        self.assertEqual(
+            [n.number_token for n in nodes if n.kind == "number"], ["1.00"]
+        )
+        self.assertEqual(nodes[-1].value, "still here")
+        self.assertEqual(nodes[nodes[-1].parent_id or 0].name, "p")
+
+    @unittest.skipUnless(find_spec("pyarrow"), "requires krang[parquet]")
+    def test_parquet_includes_embedded_documents(self):
+        import pyarrow.parquet as pq
+
+        nodes = list(shred('{"data":"id,id"}', embedded=[Rule(FIELD, "csv")]))
+        sink = io.BytesIO()
+        write_parquet(nodes, sink, row_group_size=2)
+        with pq.ParquetFile(sink) as file:
+            self.assertEqual(file.read().to_pylist(), [n.to_dict() for n in nodes])
+
+    def test_cli_rules_and_diagnostics(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rules.json"
+            path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "path": FIELD,
+                            "format": "json",
+                            "handlers": ["base64"],
+                            "nested": [{"path": FIELD, "format": "csv"}],
+                        }
+                    ]
+                )
+            )
+            data = json.dumps({"data": encoded(b'{"data":"id,id"}')}).encode()
+            result = cli("--embedded", path, data=data)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                [json.loads(r)["kind"] for r in result.stdout.splitlines()].count(
+                    "document"
+                ),
+                3,
+            )
+            skipped = cli("--embedded", path, data=b'{"data":"?"}')
+            self.assertEqual(skipped.returncode, 0)
+            self.assertIn(b"skipped embedding at node 2", skipped.stderr)
+            self.assertEqual(len(skipped.stdout.splitlines()), 3)
+            path.write_text('[{"path": [], "format":"bogus"}]')
+            failed = cli("--embedded", path, data=data)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertFalse(failed.stdout)
+            self.assertNotIn(b"Traceback", failed.stderr)

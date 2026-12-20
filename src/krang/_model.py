@@ -9,8 +9,10 @@ from dataclasses import dataclass, fields
 from decimal import Decimal
 from typing import Literal, NamedTuple
 
+Format = Literal["xml", "json", "csv", "html", "yaml", "toml"]
 Kind = Literal[
     "document",
+    "doctype",
     "element",
     "attribute",
     "text",
@@ -22,8 +24,19 @@ Kind = Literal[
     "number",
     "boolean",
     "null",
+    "mapping",
+    "pair",
+    "scalar",
+    "alias",
+    "toml-integer",
+    "toml-float",
+    "toml-date",
+    "toml-time",
+    "toml-datetime",
 ]
-Relationship = Literal["child", "attribute", "member", "item"]
+Relationship = Literal[
+    "child", "attribute", "member", "item", "key", "value", "embedded"
+]
 
 
 class ShredError(ValueError):
@@ -108,9 +121,11 @@ class Builder:
     ) -> Node:
         parent = self._parents[-1]
         position = None
-        # Each container has only one ordered relationship: child, member or
-        # item. XML attributes are attached separately, never in content order.
-        if relationship != "attribute":
+        # A YAML pair has exactly one key and one value. Attributes never
+        # occupy content positions. All other siblings share one sequence.
+        if relationship in ("key", "value"):
+            position = 1
+        elif relationship != "attribute":
             parent.children += 1
             position = parent.children
         node = Node(
@@ -123,7 +138,15 @@ class Builder:
             **properties,
         )
         self._next_id += 1
-        if kind in ("element", "object", "array"):
+        if kind in (
+            "element",
+            "doctype",
+            "object",
+            "array",
+            "mapping",
+            "pair",
+            "scalar",
+        ):
             self._parents.append(_Parent(node.node_id))
         return node
 

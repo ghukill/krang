@@ -1,8 +1,10 @@
 # Krang
 
-Shred one XML or JSON document into a stream of nodes. No schema, field mapping,
-or database required. Each occurrence gets a parent pointer, so you can ask new
-questions later without having to parse a flattened key or reopen the document.
+Shred one XML, JSON, CSV, HTML, YAML or TOML document into a stream of nodes.
+No schema, field mapping or database required. Each occurrence gets a parent
+pointer, so you can ask new questions later without parsing a flattened key or
+reopening the document. A string containing another document? [Shred it in
+place](#embedded-documents) without losing the original value.
 
 ## Try it
 
@@ -56,14 +58,40 @@ uv run krang examples/record.xml | duckdb -list -f examples/title.sql
 # 7|Cats : a history /
 ```
 
-`jq` and DuckDB are optional consumers. The parser, JSON Lines and tree output
-need only Python 3.11+. Parquet output uses the optional PyArrow dependency.
+`jq` and DuckDB are optional consumers. XML, JSON, CSV, JSON Lines output and
+the tree display need only Python 3.11+. Other readers and Parquet are optional.
 
 ## Install
 
 From a neighboring Python project, `uv add ../krang` installs both the library
 and `uv run krang`. For a standalone command, run `uv tool install .` in this
 checkout. `python -m krang` works in an environment with Krang installed.
+
+## Input formats
+
+Only XML and JSON are auto-detected. For the others, select `format=` in Python
+or `-f` on the CLI. File extensions don't change detection. CSV, HTML, YAML and
+TOML inputs are read in full; byte input for these formats must be UTF-8 (an
+initial BOM is accepted).
+
+| Format | Install | Node representation |
+|---|---|---|
+| `xml` | Base | Elements, attributes and mixed content, including namespaces. |
+| `json` | Base | Objects, arrays and typed values, including duplicate keys. |
+| `csv` | Base | An array of rows, each an array of strings. Python's strict CSV reader, comma delimiter. No header inference, padding, trimming or type conversion. |
+| `html` | `krang[html]` | html5lib's HTML5 tree, including implied elements, comments, SVG namespaces and a `doctype` node with optional `publicId` and `systemId` attributes. No scripts run or resources fetched. |
+| `yaml` | `krang[yaml]` | PyYAML events for one document. `mapping` holds ordered `pair` items with separate `key` and `value` children. Sequences are arrays. `scalar` values are strings; explicit tags, anchors and scalar styles are attributes. `alias` stores the anchor name. No type inference, alias expansion, merges or object construction. |
+| `toml` | `krang[toml]` | TOMLKit tables and arrays in source order, strings and booleans, plus `toml-integer`, `toml-float`, `toml-date`, `toml-time` and `toml-datetime` with literal text values. Dotted keys can produce repeated table occurrences rather than a merged dictionary. |
+
+These are parser results, not a source round trip. HTML recovers from markup
+errors and can insert or move elements. YAML and TOML comments aren't nodes.
+
+```sh
+printf 'id,id\n007,\n' | uv run krang -f csv --tree
+printf '<p>before<br>after' | uv run --extra html krang -f html --tree
+printf 'x: &a [yes, *a]\n' | uv run --extra yaml krang -f yaml --tree
+printf 'size = 1_000\n' | uv run --extra toml krang -f toml --tree
+```
 
 ## Python
 
@@ -81,11 +109,9 @@ print([n.value for n in nodes if n.kind == "text" and n.parent_id in bar_ids])
 # ['42'] — not the 99 in the next bar, or the 42 in the note
 ```
 
-`shred(source, *, format=None)` accepts literal `str` or `bytes`, a `Path`, or
-an open binary or text stream. Use `Path` for filenames; strings are always
-content. Caller-owned streams stay open. The default detects XML or JSON from
-content, not the file extension. Override with `format="xml"` or `format="json"`
-(`-f xml` or `-f json` in the CLI). Omit the CLI filename or use `-` for stdin.
+`shred(source, *, format=None, embedded=(), on_skip=None)` accepts literal `str`
+or `bytes`, a `Path`, or an open binary or text stream. Caller-owned streams
+stay open. Omit the CLI filename or use `-` for stdin.
 
 `shred` yields `Node` objects in preorder. You only need `list()` for random
 access. IDs are contiguous within a document, so a complete list can be
@@ -93,11 +119,11 @@ indexed by `node_id`. Supply your own document ID when combining shreds.
 
 | Field | Meaning |
 |---|---|
-| `node_id`, `parent_id`, `depth` | Document is ID 0 at depth 0, with no parent. |
-| `relationship` | `child`, `attribute`, `member`, `item`, or `None` for the document. |
-| `position` | One-based within the parent and relationship. No position for attributes or the document. |
-| `kind` | `document`; XML `element`, `attribute`, `text`, `comment`, `processing-instruction`; JSON `object`, `array`, `string`, `number`, `boolean`, `null`. |
-| `name` | XML local name, instruction target, or literal JSON member key. Array items are unnamed. |
+| `node_id`, `parent_id`, `depth` | Outer document is ID 0 at depth 0, with no parent. |
+| `relationship` | `child`, `attribute`, `member`, `item`, `key`, `value`, `embedded`, or `None` for the outer document. |
+| `position` | One-based within the parent and relationship. No position for attributes or the outer document. |
+| `kind` | `document`; `element`, `attribute`, `text`, `comment`, `processing-instruction`; `object`, `array`, `string`, `number`, `boolean`, `null`; see [input formats](#input-formats) for additional kinds. |
+| `name` | Element or attribute name, doctype, instruction target, or literal member key. Array items are unnamed. |
 | `value` | String, boolean, integer, `Decimal`, or `None`. Check `kind` for JSON null versus a container. |
 | `number_token` | Original JSON number spelling, e.g. `-0` or `1.2300e+400`. |
 | `namespace`, `prefix` | XML namespace URI and source prefix, when present. |
@@ -126,6 +152,57 @@ for path, count in counts.items():
 # x number 2
 # x string 1
 ```
+
+## Embedded documents
+
+Pass a `Rule` to interpret a specific structural path during the initial shred.
+The outer value stays intact. The inner `document` becomes its child with
+relationship `embedded`, position 1. Both use the same contiguous preorder IDs;
+changing the rules can change subsequent IDs.
+
+```python
+from pathlib import Path
+from krang import Rule, Step, shred
+
+page = Rule(
+    path=(Step("child", "object", None, None),
+          Step("member", "string", "html_base64", None)),
+    handlers=("base64",),
+    format="html",
+)
+nodes = list(shred(Path("examples/embedded.json"), embedded=[page]))
+assert nodes[2].name == "html_base64"
+assert nodes[3].kind == "document" and nodes[3].parent_id == 2
+```
+
+Paths are exact tuples from `with_paths`, starting below a document, with no
+wildcards or position tests. Each matching `string`, `text`, `attribute` or
+YAML `scalar` is eligible. Use one rule per path. `nested=(another_rule,)`
+matches relative to the new document, not the outer root. Only explicitly
+configured levels are expanded.
+
+Handlers run left to right on the value's UTF-8 bytes. `"base64"` is strict
+standard Base64. `"url"` decodes percent escapes, preserves `+` and never makes
+a request. `("zip", "page.html")` and `("tar", "page.html")` select a single
+regular member by exact name, in memory. For example, `handlers=("base64",
+("zip", "page.html"))` decodes an archive and reads one page. ZIP supports
+stored and deflated members; TAR must be uncompressed. Archive inputs, selected
+members and final decoded documents are limited to 2 MiB each. No extraction to
+disk, encrypted entries or links. These limits aren't a memory sandbox.
+
+The CLI takes a JSON array of the same rules, using arrays for tuples and
+`[relationship, kind, name, namespace]` for steps. This [example](examples/embedded-rules.json)
+also shreds JSON inside a `script` in the HTML head:
+
+```sh
+uv run --extra html krang examples/embedded.json --embedded examples/embedded-rules.json --tree
+```
+
+Each embedded parse is buffered until complete. Empty payloads, decoding
+failures and invalid embedded documents leave the original value with **no
+partial subtree**. Supply `on_skip=lambda node_id, reason: ...` for diagnostics;
+the CLI reports skips on stderr. Configuration errors, missing extras and
+outer-document errors are **not** skipped.
 
 ## Parquet
 
@@ -180,6 +257,6 @@ and closes the stream.
   The CLI reports errors on stderr and exits nonzero. Discard partial output on
   failure; use `set -o pipefail` in shell pipelines.
 
-Run `uv run --extra parquet python -m unittest` for the full suite, or
+Run `uv run --all-extras python -m unittest` for the full suite, or
 `uv run python -m unittest` for the dependency-free subset. `uv build` builds
 the distribution.
