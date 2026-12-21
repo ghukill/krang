@@ -12,7 +12,7 @@ from typing import get_args
 
 import duckdb
 
-from . import Format, Node, Rule, Step, register_udf
+from . import Format, Node, Rule, Step
 from ._pipeline import destination, export, node_query
 
 _INPUTS = get_args(Format)
@@ -197,7 +197,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"krang shell: {exc}", file=sys.stderr)
             return 1
     parser, args = _arguments(argv)
-    source = None if args.file == "-" else Path(args.file)
+    source = Path(args.file) if args.file != "-" else None
+    if source is None and args.sql is None:
+        source = sys.stdin.buffer
     target = None if args.output == "-" else Path(args.output)
     try:
         rules = ()
@@ -216,15 +218,17 @@ def main(argv: list[str] | None = None) -> int:
         with destination(target, args.writer) as path:
             database = str(path) if args.writer == "duckdb" else ":memory:"
             with duckdb.connect(database) as db:
-                register_udf(
+                query, params = node_query(
                     db,
+                    source,
+                    sql=args.sql,
+                    format=args.reader,
                     documents=args.documents,
                     namespaces=args.namespaces,
                     embedded=rules,
                     on_skip=_skip if rules else None,
-                    _binary_text=args.writer in ("jsonl", "tree"),
+                    binary_text=args.writer in ("jsonl", "tree"),
                 )
-                query, params = node_query(db, source, args.sql, args.reader or "auto")
                 export(db, query, params, args.writer, path, _tree_line)
         sys.stdout.flush()
     except BrokenPipeError:

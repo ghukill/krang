@@ -2,7 +2,8 @@ import unittest
 
 import duckdb
 
-from krang import register_udf, shred
+from krang import register_udf
+from krang._shred import iter_nodes
 
 
 class TestUDF(unittest.TestCase):
@@ -16,7 +17,7 @@ class TestUDF(unittest.TestCase):
             '<r xmlns:key="urn:key" xmlns:value="urn:value"/>',
         ):
             result = self.db.execute("SELECT krang(?, 'xml')", [xml]).fetchall()
-            self.assertEqual(result, [([n.to_dict() for n in shred(xml)],)])
+            self.assertEqual(result, [([n.to_dict() for n in iter_nodes(xml)],)])
 
     def test_unnest_keeps_source_keys_and_exact_tokens(self):
         rows = self.db.execute("""

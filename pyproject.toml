@@ -1,7 +1,7 @@
 [project]
 name = "krang"
 version = "0.2.0"
-description = "Shred structured documents into an ordered stream of queryable nodes"
+description = "Shred structured documents into ordered, queryable node rows in DuckDB"
 readme = "README.md"
 authors = [
     { name = "Graham Hukill", email = "ghukill@gmail.com" }
@@ -18,7 +18,6 @@ dependencies = [
 [project.optional-dependencies]
 yaml = ["pyyaml>=6"]
 toml = ["tomlkit>=0.15.3,<0.16"]
-parquet = ["pyarrow>=20"]
 
 [project.scripts]
 krang = "krang.cli:main"

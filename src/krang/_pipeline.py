@@ -1,30 +1,96 @@
-"""CLI query plan: read one input relation, expand krang(), consume typed rows."""
+"""One DuckDB query for the Python relation and CLI exports."""
 
 from __future__ import annotations
 
+import glob
 import json
 import sys
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
+from os import PathLike
 from pathlib import Path
 from shutil import copyfileobj
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
 
-from ._model import Node
+import duckdb
+
+from ._duckdb import register_udf
+from ._embedded import Rule
+from ._json import _numeric_value
+from ._model import _COLUMNS, Format, Node, Step
+from ._model import with_paths as _with_paths
 from ._output import staged_file
+from ._shred import Input, read_stream
 
-if TYPE_CHECKING:
-    import duckdb
+Source = Input | PathLike[str]
+
+
+def shred(
+    source: Source | None = None,
+    *,
+    format: Format | None = None,
+    sql: str | None = None,
+    documents: str | None = None,
+    namespaces: dict[str, str] | None = None,
+    embedded: Iterable[Rule] = (),
+    on_skip: Callable[[int, str], None] | None = None,
+) -> duckdb.DuckDBPyRelation:
+    """Shred once into a DuckDB relation backed by a private in-memory database.
+
+    Strings and bytes are documents. Use a Path for a file. Streams stay open.
+    Select matches with documents, or supply a trusted SELECT via sql instead.
+    For an existing DuckDB connection, use register_udf directly.
+    """
+    db = duckdb.connect()
+    try:
+        query, params = node_query(
+            db,
+            source,
+            format=format,
+            sql=sql,
+            documents=documents,
+            namespaces=namespaces,
+            embedded=embedded,
+            on_skip=on_skip,
+        )
+        # A lazy UDF relation would reread the source and repeat callbacks on
+        # every query. The returned table relation keeps its connection alive.
+        db.execute("CREATE TABLE nodes AS " + query, params)
+        if sql is not None and source is not None:
+            db.execute("DETACH src")
+        return db.table("nodes")
+    except BaseException:
+        db.close()
+        raise
 
 
 def node_query(
-    db: duckdb.DuckDBPyConnection, source: Path | None, sql: str | None, fmt: str
+    db: duckdb.DuckDBPyConnection,
+    source: Source | None,
+    *,
+    format: Format | None,
+    sql: str | None,
+    documents: str | None,
+    namespaces: dict[str, str] | None,
+    embedded: Iterable[Rule],
+    on_skip: Callable[[int, str], None] | None,
+    binary_text: bool = False,
 ) -> tuple[str, list]:
-    """Keep paths and values out of SQL. Only --sql is executable input."""
+    """Configure the shredder and bind input values. Only sql is executable."""
+    if sql is not None and documents is not None:
+        raise ValueError("choose either sql or documents to define document boundaries")
+    register_udf(
+        db,
+        documents=documents,
+        namespaces=namespaces,
+        embedded=embedded,
+        on_skip=on_skip,
+        _binary_text=binary_text,
+    )
+    fmt = "auto" if format is None else format
     if sql is not None:
-        import duckdb
-
+        if source is not None and not isinstance(source, PathLike):
+            raise TypeError("sql accepts only a database Path as source")
         statements = db.extract_statements(sql)
         if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
             raise ValueError("--sql expects one SELECT returning a document column")
@@ -43,15 +109,18 @@ def node_query(
             [fmt],
         )
     if source is None:
-        return "FROM krang_rows(?, ?)", [sys.stdin.buffer.read(), fmt]
-    # A file is a single value, not a glob of unrelated documents. Reading a
-    # BLOB lets Expat and the JSON decoder honor the original byte encoding.
+        raise TypeError("shred requires a source or sql")
+    if not isinstance(source, PathLike):
+        document = source if isinstance(source, (str, bytes)) else read_stream(source)
+        return "FROM krang_rows(?, ?)", [document, fmt]
+    # read_blob interprets even bound filenames as globs. A Path names one
+    # literal file; preserve the bytes for Expat and the JSON decoder.
     return (
         (
             "SELECT unnest(krang(coalesce((SELECT content FROM read_blob(?)), "
             "error('input file not found')), ?), recursive := true)"
         ),
-        [str(source), fmt],
+        [glob.escape(str(source)), fmt],
     )
 
 
@@ -74,14 +143,44 @@ def destination(target: Path | None, writer: str) -> Generator[Path | None, None
 
 
 def _delimited(query: str) -> str:
-    # Match write_csv/write_tsv: disambiguate literal backslashes from NULL
-    # and emit namespace maps as JSON, not DuckDB's MAP display syntax.
+    # Disambiguate literal backslashes from NULL and emit namespace maps
+    # as JSON rather than DuckDB's MAP display syntax.
     escaped = [
         f"CASE WHEN starts_with({col}, '\\') THEN '\\' || {col} ELSE {col} END AS {col}"
         for col in ("name", "value", "namespace", "prefix")
     ]
     escaped.append("to_json(namespace_declarations) AS namespace_declarations")
     return f"SELECT * REPLACE ({', '.join(escaped)}) FROM ({query})"
+
+
+def _node(fields: dict) -> Node:
+    for key in ("name", "value"):
+        if isinstance(fields[key], bytes):
+            fields[key] = fields[key].decode("utf-8", "surrogatepass")
+    if fields["kind"] == "boolean":
+        fields["value"] = fields["value"] == "true"
+    elif fields["number_token"] is not None:
+        fields["value"] = _numeric_value(fields["number_token"])
+    return Node(**fields)
+
+
+def _relation_nodes(relation: duckdb.DuckDBPyRelation) -> Iterator[Node]:
+    if "document_id" in relation.columns:
+        raise ValueError(
+            "select one document and exclude document_id before computing paths"
+        )
+    rows = relation.project(", ".join(_COLUMNS)).order("node_id")
+    for row in rows.iter_rows():
+        yield _node(dict(zip(_COLUMNS, row)))
+
+
+def with_paths(
+    nodes: duckdb.DuckDBPyRelation | Iterable[Node],
+) -> Iterator[tuple[Node, tuple[Step, ...]]]:
+    """Pair the nodes of one complete document with their structural paths."""
+    if isinstance(nodes, duckdb.DuckDBPyRelation):
+        nodes = _relation_nodes(nodes)
+    yield from _with_paths(nodes)
 
 
 def _lines(
@@ -98,12 +197,7 @@ def _lines(
                 if "document_id" in fields
                 else None
             )
-            for key in ("name", "value"):
-                if fields[key] is not None:
-                    fields[key] = fields[key].decode("utf-8", "surrogatepass")
-            if fields["kind"] == "boolean":
-                fields["value"] = fields["value"] == "true"
-            node = Node(**fields)
+            node = _node(fields)
             if tree:
                 line = tree(node)
                 if node.depth == 0 and doc_id is not None:

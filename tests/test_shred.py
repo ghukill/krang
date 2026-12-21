@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from krang import ShredError, Step, shred, with_paths
+from krang._shred import iter_nodes
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -23,7 +24,7 @@ class ShortReads:
 def rows(data):
     return [
         (n.node_id, n.parent_id, n.relationship, n.position, n.kind, n.name, n.value)
-        for n in shred(data)
+        for n in iter_nodes(data)
     ]
 
 
@@ -41,14 +42,14 @@ class TestXML(unittest.TestCase):
         )
 
     def test_attribute_only_and_empty_elements(self):
-        nodes = list(shred('<a><b x="" y="42"/><b></b></a>'))
+        nodes = list(iter_nodes('<a><b x="" y="42"/><b></b></a>'))
         self.assertEqual([n.value for n in nodes if n.kind == "attribute"], ["", "42"])
         self.assertEqual([n.position for n in nodes if n.name == "b"], [1, 2])
         self.assertFalse(any(n.kind == "text" for n in nodes))
 
     def test_mixed_content_and_markup(self):
         xml = "<?pre one?><p>There are <em>42</em> cats.<!--ok--> <?inner x?></p><!--end-->"
-        nodes = list(shred(xml))
+        nodes = list(iter_nodes(xml))
         self.assertEqual(
             [(n.position, n.kind, n.name, n.value) for n in nodes if n.parent_id == 2],
             [
@@ -74,7 +75,7 @@ class TestXML(unittest.TestCase):
             '<r xmlns="urn:base" xmlns:a="urn:x" xmlns:b="urn:x" id="1">'
             '<a:c b:id="2"/><b:c xmlns:b="urn:y"/><b:c xmlns=""><d/></b:c></r>'
         )
-        _, r, attr, first, namespaced, second, third, d = shred(xml)
+        _, r, attr, first, namespaced, second, third, d = iter_nodes(xml)
         self.assertEqual(
             r.namespace_declarations, {"": "urn:base", "a": "urn:x", "b": "urn:x"}
         )
@@ -91,9 +92,9 @@ class TestXML(unittest.TestCase):
     def test_character_data_coalesced_across_chunks(self):
         data = "\ufeff<r>é&amp;<![CDATA[<>]]>&#10;tail</r>".encode()
         source = ShortReads(data[i : i + 1] for i in range(len(data)))
-        _, _, text = shred(source)
+        _, _, text = iter_nodes(source)
         self.assertEqual(text.value, "é&<>\ntail")
-        self.assertEqual(list(shred(data)), list(shred(io.BytesIO(data))))
+        self.assertEqual(list(iter_nodes(data)), list(iter_nodes(io.BytesIO(data))))
 
     def test_yields_before_reading_whole_xml(self):
         read = []
@@ -103,7 +104,7 @@ class TestXML(unittest.TestCase):
             read.append("end")
             yield b"</p>"
 
-        stream = shred(ShortReads(pieces()))
+        stream = iter_nodes(ShortReads(pieces()))
         self.assertEqual(
             [next(stream).kind for _ in range(4)],
             ["document", "element", "element", "text"],
@@ -116,7 +117,7 @@ class TestXML(unittest.TestCase):
         data = '<?xml version="1.0" encoding="iso-8859-1"?><p>café</p>'.encode(
             "latin-1"
         )
-        self.assertEqual(list(shred(data))[-1].value, "café")
+        self.assertEqual(list(iter_nodes(data))[-1].value, "café")
 
     def test_no_doctype_or_entity_resolution(self):
         for dtd in [
@@ -124,7 +125,7 @@ class TestXML(unittest.TestCase):
             '<!DOCTYPE r [<!ENTITY x "x">]>',
         ]:
             with self.assertRaisesRegex(ShredError, "DOCTYPE"):
-                list(shred(dtd + "<r/>"))
+                list(iter_nodes(dtd + "<r/>"))
 
 
 class TestJSON(unittest.TestCase):
@@ -142,7 +143,7 @@ class TestJSON(unittest.TestCase):
         )
 
     def test_duplicate_keys_empty_names_and_typed_values(self):
-        nodes = list(shred('{"":null,"x":"","x":false,"x":0,"x":"0","[]":{}}'))[2:]
+        nodes = list(iter_nodes('{"":null,"x":"","x":false,"x":0,"x":"0","[]":{}}'))[2:]
         self.assertEqual([n.name for n in nodes], ["", "x", "x", "x", "x", "[]"])
         self.assertEqual([n.position for n in nodes], [1, 2, 3, 4, 5, 6])
         self.assertEqual(
@@ -153,7 +154,7 @@ class TestJSON(unittest.TestCase):
         self.assertIs(type(nodes[3].value), int)
 
     def test_only_valid_number_tokens_can_be_written_literally(self):
-        _, node = shred("1")
+        _, node = iter_nodes("1")
         with self.assertRaises(ValueError):
             replace(node, number_token='1,"extra":42').to_json()
 
@@ -174,28 +175,28 @@ class TestJSON(unittest.TestCase):
     def test_scalar_roots_and_exact_number_tokens(self):
         for token in ["42", "-0", "1e400", "1.23456789012345678900E-50", "9" * 5000]:
             with self.subTest(token=token[:30]):
-                _, node = shred(token)
+                _, node = iter_nodes(token)
                 self.assertEqual(node.number_token, token)
                 self.assertEqual(node.value, Decimal(token))
                 row = json.loads(node.to_json(), parse_float=str, parse_int=str)
                 self.assertEqual(row["value"], token)
                 self.assertEqual(row["number_token"], token)
-        self.assertEqual(list(shred('"<looks-like-xml/>"'))[-1].kind, "string")
-        self.assertEqual(list(shred("null"))[-1].kind, "null")
+        self.assertEqual(list(iter_nodes('"<looks-like-xml/>"'))[-1].kind, "string")
+        self.assertEqual(list(iter_nodes("null"))[-1].kind, "null")
 
 
 class TestCommonModel(unittest.TestCase):
     def test_sources_and_detection(self):
         for data in ["   \n <x>é</x>", '\t {"":true}']:
-            expected = list(shred(data))
+            expected = list(iter_nodes(data))
             for encoding in ["utf-8-sig", "utf-16"]:
                 source = io.BytesIO(data.encode(encoding))
-                self.assertEqual(list(shred(source)), expected)
+                self.assertEqual(list(iter_nodes(source)), expected)
                 self.assertFalse(source.closed)
-            self.assertEqual(list(shred(io.StringIO(data))), expected)
-        self.assertEqual(list(shred("true", format="json"))[-1].value, True)
+            self.assertEqual(list(iter_nodes(io.StringIO(data))), expected)
+        self.assertEqual(list(iter_nodes("true", format="json"))[-1].value, True)
         with self.assertRaises(ValueError):
-            list(shred("true", format="unknown"))  # ty: ignore[invalid-argument-type]
+            list(iter_nodes("true", format="unknown"))  # ty: ignore[invalid-argument-type]
 
     def test_invalid_documents_do_not_finish_normally(self):
         for data in [
@@ -213,9 +214,9 @@ class TestCommonModel(unittest.TestCase):
             b'<?xml version="1.0" encoding="shift_jis"?><x/>',
         ]:
             with self.subTest(data=data), self.assertRaises(ShredError):
-                list(shred(data))
+                list(iter_nodes(data))
         with self.assertRaises(ShredError):
-            list(shred("true", format="xml"))
+            list(iter_nodes("true", format="xml"))
 
     def test_typed_paths_keep_keys_literal(self):
         pairs = list(with_paths(shred('{"a/b":1,"a":{"b":1},"x":[1,2,"3"]}')))
@@ -233,7 +234,7 @@ class TestCommonModel(unittest.TestCase):
             "<ordering><duck>200</duck><duck>201</duck><goose>202</goose></ordering></root>"
         )
         # No parser access or reliance on physical row order after persistence.
-        nodes = {n.node_id: n for n in reversed(list(shred(xml)))}
+        nodes = {n.node_id: n for n in reversed(list(iter_nodes(xml)))}
         goose = next(n for n in nodes.values() if n.value == "202")
         assert goose.parent_id is not None
         group = nodes[goose.parent_id].parent_id
@@ -248,7 +249,7 @@ class TestCommonModel(unittest.TestCase):
 
     def test_relationships_and_scope(self):
         for ext in ["xml", "json"]:
-            nodes = list(shred(EXAMPLES / f"animals.{ext}"))
+            nodes = [n for n, _ in with_paths(shred(EXAMPLES / f"animals.{ext}"))]
             self.assertEqual([n.node_id for n in nodes], list(range(len(nodes))))
             for n in nodes[1:]:
                 assert n.parent_id is not None

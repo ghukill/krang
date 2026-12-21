@@ -1,38 +1,25 @@
-"""DuckDB output and a SQL scalar function sharing the same node schema."""
+"""Expose the parser as a DuckDB scalar function and table macro."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from itertools import islice
-from os import PathLike
-from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
+
+import duckdb
 
 from ._embedded import Rule, index_rules
-from ._model import _COLUMNS, Format, Node, ShredError
-from ._output import staged_file, text_row, text_value
+from ._model import Format, Node, ShredError
+from ._output import text_value
 from ._shred import _shreds
-
-if TYPE_CHECKING:
-    import duckdb
 
 _NODE_SCHEMA = """
     node_id BIGINT, parent_id BIGINT, relationship VARCHAR, position BIGINT,
     depth INTEGER, kind VARCHAR, name {text}, value {text}, number_token VARCHAR,
     namespace VARCHAR, prefix VARCHAR, namespace_declarations MAP(VARCHAR, VARCHAR)
 """
-_CREATE = f"CREATE TABLE nodes ({_NODE_SCHEMA.format(text='VARCHAR')})"
 _ROWS_MACRO = """krang_rows(doc, fmt) AS TABLE
 SELECT unnest(krang(doc, fmt), recursive := true)
 """
-# Bind a list per column, not one query per node. Decode only the namespace
-# map; even very large number tokens travel as ordinary strings.
-_INSERT = "INSERT INTO nodes SELECT " + ", ".join(
-    "unnest(?)::JSON::MAP(VARCHAR, VARCHAR)"
-    if name == "namespace_declarations"
-    else "unnest(?)"
-    for name in _COLUMNS
-)
 
 
 def _row(node: Node) -> dict:
@@ -98,24 +85,3 @@ def register_udf(
         side_effects=on_skip is not None,
     )
     connection.execute("CREATE TEMP MACRO " + _ROWS_MACRO)
-
-
-def write_duckdb(nodes: Iterable[Node], destination: str | PathLike[str]) -> None:
-    """Create a DuckDB file with a nodes table. Never replace an existing file."""
-    import duckdb
-
-    with staged_file(Path(destination), replace=False) as staged:
-        try:
-            with duckdb.connect(str(staged)) as connection:
-                connection.execute(_CREATE)
-                rows = map(text_row, nodes)
-                while batch := list(islice(rows, 10_000)):
-                    try:
-                        connection.execute(_INSERT, list(zip(*batch)))
-                    except RuntimeError as exc:
-                        # DuckDB 1.4 raises a pybind11 cast error for lone surrogates.
-                        raise ShredError(
-                            f"cannot bind DuckDB values (strings require UTF-8): {exc}"
-                        ) from exc
-        except (duckdb.Error, UnicodeEncodeError) as exc:
-            raise ShredError(f"cannot write DuckDB: {exc}") from exc

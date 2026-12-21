@@ -1,11 +1,9 @@
 """Shred a structured document into addressable occurrences."""
 
-from ._csv import write_csv, write_tsv
-from ._duckdb import register_udf, write_duckdb
+from ._duckdb import register_udf
 from ._embedded import Rule
-from ._model import Format, Node, ShredError, Step, with_paths
-from ._parquet import write_parquet
-from ._shred import shred
+from ._model import Format, Node, ShredError, Step
+from ._pipeline import shred, with_paths
 
 __all__ = [
     "Format",
@@ -16,8 +14,4 @@ __all__ = [
     "register_udf",
     "shred",
     "with_paths",
-    "write_csv",
-    "write_duckdb",
-    "write_parquet",
-    "write_tsv",
 ]

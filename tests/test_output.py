@@ -8,18 +8,18 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 
-from krang import Node, ShredError, shred, write_csv, write_duckdb, write_tsv
+from krang import Node, shred
 from tests.test_cli import cli
 
 
 class TestDelimited(unittest.TestCase):
     def test_header_types_null_escaping_and_quoting(self):
         data = r'{"":"","x":null,"x":"\\N","z":"\\\\N","a":false,"n":-0,"b":1.2300e+400,"c":"猫,\t\"\r\n"}'
-        for write, delimiter in ((write_csv, ","), (write_tsv, "\t")):
+        for fmt, delimiter in (("csv", ","), ("tsv", "\t")):
             with self.subTest(delimiter=delimiter):
-                stream = io.StringIO(newline="")
-                write(shred(data), stream)
-                stream.seek(0)
+                result = cli("--to", fmt, data=data.encode())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                stream = io.StringIO(result.stdout.decode(), newline="")
                 reader = csv.DictReader(stream, delimiter=delimiter)
                 self.assertEqual(reader.fieldnames, [f.name for f in fields(Node)])
                 rows = list(reader)
@@ -40,21 +40,16 @@ class TestDelimited(unittest.TestCase):
                 )
                 self.assertEqual(rows[-2]["number_token"], "1.2300e+400")
 
-    def test_cli_inferred_files_and_explicit_stdout_match_api(self):
+    def test_cli_inferred_files_and_explicit_stdout_match(self):
         data = '<x xmlns="urn:x" xmlns:a="urn:a">café</x>'.encode()
         with TemporaryDirectory() as tmp:
-            for fmt, write, delimiter in (
-                ("csv", write_csv, ","),
-                ("tsv", write_tsv, "\t"),
-            ):
+            for fmt, delimiter in (("csv", ","), ("tsv", "\t")):
                 path = Path(tmp) / f"nodes.{fmt}"
                 result = cli("-o", path, data=data)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(result.stdout)
                 pipe = cli("--to", fmt, data=data)
                 self.assertEqual(pipe.returncode, 0, pipe.stderr)
-                self.assertEqual(path.read_bytes(), pipe.stdout)
-                write(shred(data), path)
                 self.assertEqual(path.read_bytes(), pipe.stdout)
                 with path.open(encoding="utf-8", newline="") as stream:
                     rows = list(csv.DictReader(stream, delimiter=delimiter))
@@ -83,7 +78,7 @@ class TestDuckDB(unittest.TestCase):
                     [f.name for f in fields(Node)],
                 )
                 self.assertEqual(
-                    query.fetchall(), [tuple(n.to_dict().values()) for n in shred(data)]
+                    query.fetchall(), shred(data).order("node_id").fetchall()
                 )
 
     def test_json_tokens_and_batches(self):
@@ -94,7 +89,8 @@ class TestDuckDB(unittest.TestCase):
         )
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "result.db"
-            write_duckdb(shred(data), path)
+            result = cli("-o", path, "-t", "duckdb", data=data.encode())
+            self.assertEqual(result.returncode, 0, result.stderr)
             with duckdb.connect(str(path), read_only=True) as db:
                 rows = db.execute(
                     "SELECT kind, value, number_token FROM nodes WHERE name = 'x' ORDER BY node_id"
@@ -119,6 +115,6 @@ class TestDuckDB(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "result.duckdb"
             for data in ("<x>" + "<y/>" * 20000 + "</wrong>", r'"\ud800"'):
-                with self.assertRaises(ShredError):
-                    write_duckdb(shred(data), path)
+                result = cli("-o", path, data=data.encode())
+                self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(list(Path(tmp).iterdir()), [])

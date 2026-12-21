@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from itertools import chain
-from os import PathLike
 from typing import Protocol, cast, get_args
 
 from ._csv import parse_csv, parse_tsv
@@ -21,7 +20,7 @@ class _Reader(Protocol):
     def read(self, size: int, /) -> str | bytes: ...
 
 
-Source = str | bytes | PathLike | _Reader
+Input = str | bytes | _Reader
 _TEXT_PARSERS = {
     "csv": parse_csv,
     "tsv": parse_tsv,
@@ -33,7 +32,7 @@ _Skip = Callable[[int, str], None]
 _CHUNK_SIZE = 64 * 1024
 
 
-def _chunks(source: str | bytes | _Reader) -> Iterator[bytes | str]:
+def _chunks(source: Input) -> Iterator[bytes | str]:
     if isinstance(source, (str, bytes)):
         for start in range(0, len(source), _CHUNK_SIZE):
             yield source[start : start + _CHUNK_SIZE]
@@ -57,6 +56,11 @@ def _read_all(chunks: Iterator[bytes | str]) -> str | bytes:
     return b"".join(cast(Iterator[bytes], parts))
 
 
+def read_stream(source: _Reader) -> str | bytes:
+    """Collect a caller-owned stream into one value to bind in DuckDB."""
+    return _read_all(_chunks(source))
+
+
 def _detect(chunks: Iterator[bytes | str]) -> tuple[Format, Iterator[bytes | str]]:
     # Look past whitespace, BOM bytes and UTF-16/32 padding, even across short
     # reads. Replay the input unchanged: the actual decoder validates encoding.
@@ -75,7 +79,7 @@ def _detect(chunks: Iterator[bytes | str]) -> tuple[Format, Iterator[bytes | str
 
 
 def _documents(
-    source: str | bytes | _Reader,
+    source: Input,
     format: Format | None,
     selector: str | None,
     namespaces: dict[str, str],
@@ -152,7 +156,7 @@ def _expand(
         try:
             # Don't publish a prefix if the last byte invalidates this child.
             data = decode(current.value, rule.handlers)
-            parsed = list(shred(data, format=rule.format))
+            parsed = list(iter_nodes(data, format=rule.format))
         except ShredError as exc:
             if on_skip is not None:
                 on_skip(current.node_id, str(exc))
@@ -163,32 +167,21 @@ def _expand(
         del parsed
 
 
-def shred(
-    source: Source,
+def iter_nodes(
+    source: Input,
     *,
     format: Format | None = None,
     embedded: Iterable[Rule] = (),
     on_skip: _Skip | None = None,
 ) -> Iterator[Node]:
-    """Yield a single preorder starting with document node 0.
-
-    Strings and bytes are literal documents. Pass a Path or an open stream for
-    files. Auto-detection distinguishes only XML and JSON. Explicit embedded
-    rules retain the original scalar and insert a child document on success.
-    On an invalid embedding, call on_skip(node_id, reason) if supplied.
-    Consume to exhaustion: errors in the outer document are never skipped.
-    """
-    if isinstance(source, PathLike):
-        with open(source, "rb") as stream:
-            yield from shred(stream, format=format, embedded=embedded, on_skip=on_skip)
-        return
+    """Internal parser iterator for one input. No DuckDB calls, even when nested."""
     rules = index_rules(embedded)
     for nodes in _shreds(source, format, None, {}, rules, on_skip):
         yield from nodes
 
 
 def _shreds(
-    source: str | bytes | _Reader,
+    source: Input,
     format: Format | None,
     selector: str | None,
     namespaces: dict[str, str],

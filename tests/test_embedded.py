@@ -9,7 +9,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from krang import Rule, ShredError, Step, shred, with_paths, write_parquet
+import duckdb
+
+from krang import Rule, ShredError, Step, shred, with_paths
+from krang._shred import iter_nodes
 from tests.test_cli import cli
 
 FIELD = (Step("child", "object", None, None), Step("member", "string", "data", None))
@@ -28,7 +31,7 @@ class TestEmbedded(unittest.TestCase):
         errors = []
         rule = Rule(FIELD, "xml")
         nodes = list(
-            shred(
+            iter_nodes(
                 source, embedded=[rule], on_skip=lambda i, msg: errors.append((i, msg))
             )
         )
@@ -59,9 +62,11 @@ class TestEmbedded(unittest.TestCase):
                 )
             ],
         )
-        self.assertEqual(list(shred("{}", embedded=[rule])), list(shred("{}")))
+        self.assertEqual(
+            list(iter_nodes("{}", embedded=[rule])), list(iter_nodes("{}"))
+        )
         with self.assertRaises(ShredError):
-            list(shred("<a/>junk", embedded=[rule]))
+            list(iter_nodes("<a/>junk", embedded=[rule]))
 
     def test_nested_rule_local_paths_and_siblings(self):
         inner = '{"data":"%3Cr%3E+%3C/r%3E","data":"%ZZ","n":-0}'
@@ -69,7 +74,7 @@ class TestEmbedded(unittest.TestCase):
         rule = Rule(FIELD, "json", ("base64",), (Rule(FIELD, "xml", ("url",)),))
         errors = []
         nodes = list(
-            shred(
+            iter_nodes(
                 json.dumps({"data": value, "after": [1]}),
                 embedded=[rule],
                 on_skip=lambda i, msg: errors.append(i),
@@ -93,7 +98,7 @@ class TestEmbedded(unittest.TestCase):
             Step("attribute", "attribute", "x", None),
         )
         data = '<p:r xmlns:p="urn:a" x="false"><r x="true"/>tail</p:r>'
-        nodes = list(shred(data, embedded=[Rule(path, "json")]))
+        nodes = list(iter_nodes(data, embedded=[Rule(path, "json")]))
         self.assertEqual([n.value for n in nodes if n.kind == "boolean"], [False])
         self.assertEqual((nodes[-1].parent_id, nodes[-1].position), (1, 2))
 
@@ -121,7 +126,9 @@ class TestEmbedded(unittest.TestCase):
                     ("other", False),
                 ):
                     rule = Rule(FIELD, "json", ("base64", (kind, member)))
-                    rows = list(shred(json.dumps({"data": value}), embedded=[rule]))
+                    rows = list(
+                        iter_nodes(json.dumps({"data": value}), embedded=[rule])
+                    )
                     self.assertEqual(len(rows), 6 if success else 3)
                     if success:
                         self.assertIs(rows[-1].value, True)
@@ -131,8 +138,8 @@ class TestEmbedded(unittest.TestCase):
             for value in ("", "???", encoded(b"<too-large/>")):
                 data = json.dumps({"data": value})
                 self.assertEqual(
-                    list(shred(data, embedded=[Rule(FIELD, "xml", ("base64",))])),
-                    list(shred(data)),
+                    list(iter_nodes(data, embedded=[Rule(FIELD, "xml", ("base64",))])),
+                    list(iter_nodes(data)),
                 )
 
     def test_new_readers_skip_bad_occurrences_and_resume(self):
@@ -150,7 +157,7 @@ class TestEmbedded(unittest.TestCase):
                 )
                 errors = []
                 nodes = list(
-                    shred(
+                    iter_nodes(
                         data,
                         embedded=[rule],
                         on_skip=lambda i, msg, errors=errors: errors.append(i),
@@ -167,12 +174,12 @@ class TestEmbedded(unittest.TestCase):
             Rule(FIELD, "csv", ("unknown",))  # ty: ignore[invalid-argument-type]
         rule = Rule(FIELD, "html")
         with self.assertRaisesRegex(ValueError, "duplicate"):
-            list(shred("{}", embedded=[rule, rule]))
+            list(iter_nodes("{}", embedded=[rule, rule]))
         with (
             patch.dict("sys.modules", {"html5lib": None}),
             self.assertRaises(ImportError),
         ):
-            list(shred('{"data":"<p>hello"}', embedded=[rule]))
+            list(iter_nodes('{"data":"<p>hello"}', embedded=[rule]))
 
     @unittest.skipUnless(find_spec("html5lib"), "requires krang[html]")
     def test_html_script_contains_json(self):
@@ -182,22 +189,21 @@ class TestEmbedded(unittest.TestCase):
         ) + (Step("child", "text", None, None),)
         rule = Rule(FIELD, "html", ("base64",), (Rule(path, "json"),))
         value = encoded(b'<script>{"n":1.00}</script><p>still here')
-        nodes = list(shred(json.dumps({"data": value}), embedded=[rule]))
+        nodes = list(iter_nodes(json.dumps({"data": value}), embedded=[rule]))
         self.assertEqual(
             [n.number_token for n in nodes if n.kind == "number"], ["1.00"]
         )
         self.assertEqual(nodes[-1].value, "still here")
         self.assertEqual(nodes[nodes[-1].parent_id or 0].name, "p")
 
-    @unittest.skipUnless(find_spec("pyarrow"), "requires krang[parquet]")
     def test_parquet_includes_embedded_documents(self):
-        import pyarrow.parquet as pq
-
-        nodes = list(shred('{"data":"id,id"}', embedded=[Rule(FIELD, "csv")]))
-        sink = io.BytesIO()
-        write_parquet(nodes, sink, row_group_size=2)
-        with pq.ParquetFile(sink) as file:
-            self.assertEqual(file.read().to_pylist(), [n.to_dict() for n in nodes])
+        data = '{"data":"id,id"}'
+        rules = [Rule(FIELD, "csv")]
+        with TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "nodes.parquet")
+            shred(data, embedded=rules).write_parquet(path)
+            rows = duckdb.read_parquet(path).order("node_id").to_dicts()
+        self.assertEqual(rows, [n.to_dict() for n in iter_nodes(data, embedded=rules)])
 
     def test_cli_rules_and_diagnostics(self):
         with TemporaryDirectory() as tmp:

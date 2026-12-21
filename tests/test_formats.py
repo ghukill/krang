@@ -4,7 +4,8 @@ import unittest
 from importlib.util import find_spec
 from unittest.mock import patch
 
-from krang import Format, ShredError, shred
+from krang import Format, ShredError
+from krang._shred import iter_nodes
 from tests.test_cli import cli
 
 
@@ -13,7 +14,7 @@ class TestFormats(unittest.TestCase):
         source = io.BytesIO(
             b'\xef\xbb\xbfid,id,notes\r\n007,,"a\r\nb"\r\n\r\n last \r\n'
         )
-        nodes = list(shred(source, format="csv"))
+        nodes = list(iter_nodes(source, format="csv"))
         self.assertFalse(source.closed)
         rows = [n for n in nodes if n.parent_id == 1]
         self.assertEqual([r.position for r in rows], [1, 2, 3, 4])
@@ -24,14 +25,16 @@ class TestFormats(unittest.TestCase):
         self.assertTrue(all(n.kind in ("array", "string") for n in nodes[1:]))
         for invalid in (b'good\n"unfinished', b"\xff"):
             with self.assertRaises(ShredError):
-                list(shred(invalid, format="csv"))
+                list(iter_nodes(invalid, format="csv"))
 
     def test_tsv_preserves_tabs_and_quoted_multiline_fields(self):
         source = 'a\tb\t\r\n"a\tb"\t"c\r\nd"\t,e'
-        cells = [n.value for n in shred(source, format="tsv") if n.kind == "string"]
+        cells = [
+            n.value for n in iter_nodes(source, format="tsv") if n.kind == "string"
+        ]
         self.assertEqual(cells, ["a", "b", "", "a\tb", "c\r\nd", ",e"])
         with self.assertRaisesRegex(ShredError, "TSV"):
-            list(shred('"unfinished', format="tsv"))
+            list(iter_nodes('"unfinished', format="tsv"))
 
     def test_optional_parsers_report_install_hint(self):
         with patch.dict("sys.modules", {"yaml": None, "tomlkit": None}):
@@ -40,7 +43,7 @@ class TestFormats(unittest.TestCase):
                     self.subTest(fmt=fmt),
                     self.assertRaisesRegex(ImportError, rf"krang\[{fmt}\]"),
                 ):
-                    list(shred("example", format=fmt))
+                    list(iter_nodes("example", format=fmt))
 
     def test_cli_matches_api(self):
         cases: list[tuple[Format, str | None, bytes]] = [
@@ -58,7 +61,7 @@ class TestFormats(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(
                     [json.loads(row) for row in result.stdout.splitlines()],
-                    [n.to_dict() for n in shred(data, format=fmt)],
+                    [n.to_dict() for n in iter_nodes(data, format=fmt)],
                 )
 
     def test_html5_tree_not_xml(self):
@@ -67,7 +70,7 @@ class TestFormats(unittest.TestCase):
             '<gcse:search></gcse:search><svg xmlns:xlink="http://www.w3.org/1999/xlink">'
             '<use xlink:href="#a"/></svg>'
         )
-        nodes = list(shred(html, format="html"))
+        nodes = list(iter_nodes(html, format="html"))
         self.assertEqual(
             [n.name for n in nodes if n.kind == "element"],
             ["html", "head", "body", "p", "br", "gcse:search", "svg", "use"],
@@ -86,14 +89,16 @@ class TestFormats(unittest.TestCase):
             nodes[-3].namespace_declarations, {"xlink": nodes[-1].namespace}
         )
         self.assertEqual((nodes[-1].prefix, nodes[-1].name), ("xlink", "href"))
-        self.assertEqual(list(shred("<!doctype>", format="html"))[1].kind, "doctype")
+        self.assertEqual(
+            list(iter_nodes("<!doctype>", format="html"))[1].kind, "doctype"
+        )
         with self.assertRaises(ShredError):
-            list(shred(html))  # Still XML by default, never HTML recovery.
+            list(iter_nodes(html))  # Still XML by default, never HTML recovery.
 
     @unittest.skipUnless(find_spec("yaml"), "requires krang[yaml]")
     def test_yaml_events_not_constructed_objects(self):
         nodes = list(
-            shred(
+            iter_nodes(
                 'key: &a [yes, *a]\nkey: !!str "007"\n? [a, b]\n: !custom other',
                 format="yaml",
             )
@@ -124,7 +129,7 @@ class TestFormats(unittest.TestCase):
         )
         for bad in ("", "a: [", "a: b\n---\nc: d"):
             with self.assertRaises(ShredError):
-                list(shred(bad, format="yaml"))
+                list(iter_nodes(bad, format="yaml"))
 
     @unittest.skipUnless(find_spec("tomlkit"), "requires krang[toml]")
     def test_toml_literals_and_table_occurrences(self):
@@ -133,7 +138,7 @@ class TestFormats(unittest.TestCase):
             "[[t]]\nat = 2020-12-20T00:00:00.123456789Z\n"
             '[[t]]\nitems = [true, nan, {k="v"}, 12:00:00, 2020-12-20]\n'
         )
-        nodes = list(shred(data, format="toml"))
+        nodes = list(iter_nodes(data, format="toml"))
         self.assertEqual(
             [n.name for n in nodes if n.parent_id == 1], ["a", "a.x", "a", "t"]
         )
@@ -153,4 +158,4 @@ class TestFormats(unittest.TestCase):
         for n in nodes:
             self.assertEqual(json.loads(n.to_json()), n.to_dict())
         with self.assertRaises(ShredError):
-            list(shred("x=1\nx=2", format="toml"))
+            list(iter_nodes("x=1\nx=2", format="toml"))
