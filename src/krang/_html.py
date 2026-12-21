@@ -12,7 +12,7 @@ def parse_html(text: str) -> Iterator[Node]:
     try:
         import html5lib
     except ImportError as exc:
-        raise ImportError("HTML parsing requires krang[html]") from exc
+        raise ImportError("HTML parsing requires html5lib") from exc
 
     builder = Builder()
     try:

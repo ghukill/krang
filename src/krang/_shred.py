@@ -7,9 +7,10 @@ from os import PathLike
 from typing import Protocol, cast, get_args
 
 from ._csv import parse_csv, parse_tsv
+from ._documents import select_elements
 from ._embedded import Rule, decode, index_rules
 from ._html import parse_html
-from ._json import parse_json
+from ._json import parse_json, select_json
 from ._model import Format, Node, ShredError, Step, with_paths
 from ._toml import parse_toml
 from ._xml import parse_xml
@@ -73,18 +74,27 @@ def _detect(chunks: Iterator[bytes | str]) -> tuple[Format, Iterator[bytes | str
     raise ShredError("empty document")
 
 
-def _document(source: str | bytes | _Reader, format: Format | None) -> Iterator[Node]:
+def _documents(
+    source: str | bytes | _Reader,
+    format: Format | None,
+    selector: str | None,
+    namespaces: dict[str, str],
+) -> Iterator[Iterator[Node]]:
     chunks = _chunks(source)
     if format is None:
         format, chunks = _detect(chunks)
     elif format not in get_args(Format):
         raise ValueError(f"unknown format: {format!r}")
 
-    yield Node(0, None, None, None, 0, "document")
+    if selector is not None and format not in ("xml", "json", "html"):
+        raise ShredError("document selection requires XML, JSON or HTML input")
     if format == "xml":
-        yield from parse_xml(chunks)
+        nodes = parse_xml(chunks)
     elif format == "json":
-        yield from parse_json(_read_all(chunks))
+        if selector is not None:
+            yield from select_json(_read_all(chunks), selector)
+            return
+        nodes = parse_json(_read_all(chunks))
     else:
         data = _read_all(chunks)
         try:
@@ -95,7 +105,14 @@ def _document(source: str | bytes | _Reader, format: Format | None) -> Iterator[
             )
         except UnicodeDecodeError as exc:
             raise ShredError(f"invalid UTF-8 for {format}: {exc}") from exc
-        yield from _TEXT_PARSERS[format](text)
+        nodes = _TEXT_PARSERS[format](text)
+
+    if selector is None:
+        yield nodes
+    else:
+        yield from select_elements(
+            nodes, selector, html=format == "html", namespaces=namespaces
+        )
 
 
 def _expand(
@@ -135,7 +152,7 @@ def _expand(
         try:
             # Don't publish a prefix if the last byte invalidates this child.
             data = decode(current.value, rule.handlers)
-            parsed = list(_document(data, rule.format))
+            parsed = list(shred(data, format=rule.format))
         except ShredError as exc:
             if on_skip is not None:
                 on_skip(current.node_id, str(exc))
@@ -166,8 +183,19 @@ def shred(
             yield from shred(stream, format=format, embedded=embedded, on_skip=on_skip)
         return
     rules = index_rules(embedded)
-    nodes = _document(source, format)
-    if rules:
-        yield from _expand(nodes, rules, on_skip)
-    else:
+    for nodes in _shreds(source, format, None, {}, rules, on_skip):
         yield from nodes
+
+
+def _shreds(
+    source: str | bytes | _Reader,
+    format: Format | None,
+    selector: str | None,
+    namespaces: dict[str, str],
+    rules: dict[tuple[Step, ...], Rule],
+    on_skip: _Skip | None,
+) -> Iterator[Iterator[Node]]:
+    """Keep document boundaries outside Node; expand embeddings after selection."""
+    for content in _documents(source, format, selector, namespaces):
+        nodes = chain((Node(0, None, None, None, 0, "document"),), content)
+        yield _expand(nodes, rules, on_skip) if rules else nodes

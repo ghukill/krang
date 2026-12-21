@@ -1,10 +1,13 @@
 # Krang
 
-Shred one XML, JSON, CSV, TSV, HTML, YAML or TOML document into a stream of nodes.
-No schema, field mapping or database required. Each occurrence gets a parent
-pointer, so you can ask new questions later without parsing a flattened key or
-reopening the document. A string containing another document? [Shred it in
-place](#embedded-documents) without losing the original value.
+Turn hierarchical documents into ordered, typed node rows in DuckDB.
+Each occurrence gets a parent pointer, so you can ask new questions without
+parsing a flattened key or reopening the document. A string containing another
+document? [Shred it in place](#embedded-documents) without losing the original.
+
+Use the CLI, [register a Python UDF](#duckdb), or start `uv run krang shell`
+and try `FROM krang_rows('<title>Cats</title>', 'xml');`. The [Python
+iterator](#python) still works independently of SQL.
 
 ## Try it
 
@@ -49,7 +52,7 @@ uv run krang examples/animals.xml --to tree
 uv run krang examples/animals.json | jq 'select(.name == "value") | {parent_id, kind, value}'
 uv run krang examples/record.xml -o record.csv
 uv run krang -i examples/animals.json -f json -t tsv -o -
-uv run --extra parquet krang examples/record.xml -o record.parquet
+uv run krang examples/record.xml -o record.parquet
 uv run krang examples/record.xml -o record.duckdb
 ```
 
@@ -71,8 +74,8 @@ followed by an output format name.
 
 File outputs are staged beside the destination and published only on success.
 They replace existing files **except DuckDB**, which requires a new path.
-Don't use the input or rules file as the output. Text sent to stdout streams
-as nodes arrive and can be partial on failure; check the exit status.
+Don't use the input or rules file as the output. Check the exit status when
+piping stdout; it can be partial on failure.
 
 With the DuckDB CLI on macOS or Linux, derive a MARC title entirely from the
 shred. [The query](examples/title.sql) finds `245` fields, joins subfields `a`
@@ -86,13 +89,58 @@ uv run krang examples/record.xml | duckdb -list -f examples/title.sql
 
 ## Install
 
-Krang requires Python 3.11+ and installs the DuckDB Python library by default.
-The DuckDB CLI and `jq` are separate, optional tools. HTML, YAML and TOML input
-and Parquet output require extras.
+Krang requires Python 3.11+. DuckDB 2.x, the UDF, XML, JSON, HTML, CSV, TSV
+and CLI Parquet output are included. The DuckDB executable and `jq` are
+separate, optional tools. Only YAML, TOML and the Python PyArrow writer need
+extras.
 
 From a neighboring Python project, `uv add ../krang` installs both the library
 and `uv run krang`. For a standalone command, run `uv tool install .` in this
 checkout. `python -m krang` works in an environment with Krang installed.
+
+## Choosing documents
+
+By default, one input is one document. Use `--documents` for multiple matches:
+
+```sh
+uv run krang examples/animals.xml --documents '/foo/bar' -o bars.duckdb
+uv run krang examples/animals.json --documents '$.foo.bar[*]' -o bars.parquet
+printf '<main><p>One<p>Two' | uv run krang -f html --documents '//main/p' -t tree
+```
+
+Each match gets a one-based `document_id` and its own `0 document` node.
+The wrapper and unmatched siblings are omitted. Node IDs, paths and embedded
+rules start over at each match. Zero matches and invalid selectors are errors.
+
+- **XML and HTML:** XPath 1.0 element queries. For XML, use prefixes from
+  the root or supply `--namespace PREFIX=URI` (repeatable). For example:
+  `--namespace o=http://www.openarchives.org/OAI/2.0/ --documents '/o:OAI-PMH/o:ListRecords/o:record'`.
+  Unprefixed XML names match no namespace. For HTML use unprefixed names
+  against the recovered HTML5 tree. Selected elements retain namespaces,
+  inherited declarations and mixed content, without a new wrapper.
+- **JSON:** JSONPath, e.g. `$[*]` or `$.items[?@.active == true]`. A match
+  can be any value. Named steps and wildcards retain duplicate occurrences.
+  Filter comparisons use native numbers and last-key lookup; emitted nodes
+  retain the original number tokens and duplicate keys.
+
+### Already one document per row?
+
+Use **either** `--documents` **or** `--sql`. The latter takes one trusted DuckDB
+SELECT returning a column named `document` and optionally `document_id`.
+Only these columns are consumed. A positional database file is attached
+read-only as `src`. Use `-f` for the document type, not the container type.
+Without it each value is auto-detected as XML or JSON.
+
+```sh
+uv run krang --sql "SELECT id AS document_id, metadata AS document FROM 'records.parquet'" -f xml -o nodes.parquet
+uv run krang catalog.duckdb --sql 'SELECT id AS document_id, xml AS document FROM src.records' -o nodes.duckdb
+uv run krang --sql "SELECT json AS document FROM read_json_objects('items.json', format='array')" -t tree
+```
+
+If the source lacks a key, Krang assigns `row_number() OVER ()` for that run.
+Use a unique, non-null source key for repeatable joins. **Match both document ID
+and node ID** when joining nodes. SQL NULL documents produce no rows. Only run
+trusted SQL; DuckDB can access files and other resources.
 
 ## Input formats
 
@@ -106,7 +154,7 @@ these formats must be UTF-8 (an initial BOM is accepted).
 | `xml` | Base | Elements, attributes and mixed content, including namespaces. |
 | `json` | Base | Objects, arrays and typed values, including duplicate keys. |
 | `csv`, `tsv` | Base | An array of rows, each an array of strings. Python's strict CSV reader, comma or tab delimiter respectively. No header inference, padding, trimming or type conversion. |
-| `html` | `krang[html]` | html5lib's HTML5 tree, including implied elements, comments, SVG namespaces and a `doctype` node with optional `publicId` and `systemId` attributes. No scripts run or resources fetched. |
+| `html` | Base | html5lib's HTML5 tree, including implied elements, comments, SVG namespaces and a `doctype` node with optional `publicId` and `systemId` attributes. No scripts run or resources fetched. |
 | `yaml` | `krang[yaml]` | PyYAML events for one document. `mapping` holds ordered `pair` items with separate `key` and `value` children. Sequences are arrays. `scalar` values are strings; explicit tags, anchors and scalar styles are attributes. `alias` stores the anchor name. No type inference, alias expansion, merges or object construction. |
 | `toml` | `krang[toml]` | TOMLKit tables and arrays in source order, strings and booleans, plus `toml-integer`, `toml-float`, `toml-date`, `toml-time` and `toml-datetime` with literal text values. Dotted keys can produce repeated table occurrences rather than a merged dictionary. |
 
@@ -116,7 +164,7 @@ errors and can insert or move elements. YAML and TOML comments aren't nodes.
 ```sh
 printf 'id,id\n007,\n' | uv run krang -f csv -t tree
 printf 'id\tname\n007\tCats\n' | uv run krang -f tsv -t tree
-printf '<p>before<br>after' | uv run --extra html krang -f html -t tree
+printf '<p>before<br>after' | uv run krang -f html -t tree
 printf 'x: &a [yes, *a]\n' | uv run --extra yaml krang -f yaml -t tree
 printf 'size = 1_000\n' | uv run --extra toml krang -f toml -t tree
 ```
@@ -223,7 +271,7 @@ The CLI takes a JSON array of the same rules, using arrays for tuples and
 also shreds JSON inside a `script` in the HTML head:
 
 ```sh
-uv run --extra html krang examples/embedded.json --embedded examples/embedded-rules.json --to tree
+uv run krang examples/embedded.json --embedded examples/embedded-rules.json --to tree
 ```
 
 Each embedded parse is buffered until complete. Empty payloads, decoding
@@ -250,9 +298,94 @@ or open text streams (use `newline=""`). Caller-owned streams stay open.
 
 ## DuckDB
 
+### Shred a column with SQL (experimental)
+
+Register once on the DuckDB instance that will run the query:
+
+```python
+import duckdb
+from krang import register_udf
+
+with duckdb.connect() as db:
+    register_udf(db)
+    db.sql("""
+        SELECT record_id, unnest(krang(payload, fmt), recursive := true)
+        FROM (VALUES
+            (1, '<title>Cats</title>', 'xml'),
+            (2, '{"title":"Dogs"}', 'json')
+        ) AS docs(record_id, payload, fmt)
+    """).show()
+```
+
+`krang(document, format)` accepts text or bytes and returns one ordered list of
+node structs per input row, with the same fields and types as the DuckDB writer.
+Use `'auto'` for XML/JSON detection. SQL NULL inputs return SQL NULL; a JSON
+`null` document produces a document node and a null node. A parse error fails
+the query. To configure selection in Python pass `documents=` and optionally
+`namespaces=` to `register_udf`. Match IDs are local to the input row, so keep
+the source key too. `embedded=` and `on_skip=` work as for `shred`.
+
+### Insert nodes from a table
+
+Call `register_udf(db)` on the connection that has your source and destination
+attached. For example, given `lake.records(source, record_id, payload, fmt)`
+and a destination with the two source keys and the node columns:
+
+```sql
+INSERT INTO lake.nodes BY NAME
+SELECT d.source, d.record_id, n.*
+FROM lake.records AS d
+CROSS JOIN LATERAL krang_rows(d.payload, d.fmt) AS n;
+```
+
+To create and populate the destination on the first run, replace the
+`INSERT INTO` line with `CREATE TABLE lake.nodes AS`. The macro expands the
+list for each source row. Keep the source key alongside `node_id`; the
+shredder doesn't assign cross-record IDs or deduplicate repeated inserts.
+A SQL NULL payload contributes no nodes. Filter to the intended batch before
+inserting, and use the consumer's transaction and retry policy.
+
+### Interactive SQL
+
+Registration isn't saved in a database file. Run `uv run krang shell` with a
+matching DuckDB 2.x executable on your PATH and Quack available. This starts
+an authenticated, temporary localhost server in Python and connects the real
+DuckDB CLI to it. Exit with `.quit`. No native Krang extension is required.
+
+```sql
+-- One list, one struct per row, or one typed column per field:
+SELECT krang('{"a":42}', 'json');
+SELECT unnest(krang('{"a":42}', 'json'));
+FROM krang_rows('{"a":42}', 'json');
+
+-- The table macro is shorthand for recursive unnest. For many documents
+-- use SELECT to carry any source columns through the expansion:
+SELECT record_id, unnest(krang(metadata, 'xml'), recursive := true)
+FROM 'records.parquet';
+```
+
+DuckDB readers can also supply preselected fragments. For example, with the
+optional Webbed community extension installed:
+
+```sql
+LOAD webbed;
+WITH records AS (
+    SELECT unnest(xml_extract_elements(
+        xml, '/o:OAI-PMH/o:ListRecords/o:record',
+        MAP {'o': 'http://www.openarchives.org/OAI/2.0/'}
+    )) AS payload
+    FROM read_xml_objects('oai.xml')
+)
+SELECT row_number() OVER () AS document_id,
+       unnest(krang(payload, 'xml'), recursive := true)
+FROM records;
+```
+
+### Write a database file
+
 The writer creates a **new** database with one `nodes` table, using the same
 columns and value representation as [Parquet](#parquet), including a map for
-namespace declarations. Use `ORDER BY node_id` to read document order.
+namespace declarations. Order by `node_id` within each document.
 No stdout, append or overwrite.
 
 ```sh
@@ -269,17 +402,15 @@ write_duckdb(shred(Path("examples/record.xml")), "nodes.duckdb")
 
 ## Parquet
 
-Install `krang[parquet]` (e.g. `uv tool install '.[parquet]'` from this checkout),
-or use `uv run --extra parquet` here. Use `--to parquet` without an output path
-for binary stdout.
+The CLI uses DuckDB COPY. Use `--to parquet` without an output path for binary stdout.
 
 ```sh
-uv run --extra parquet krang examples/record.xml -o record.parquet
-printf '%s\n' '["42",42,false,null]' | uv run --extra parquet krang --to parquet > values.parquet
+uv run krang examples/record.xml -o record.parquet
+printf '%s\n' '["42",42,false,null]' | uv run krang --to parquet > values.parquet
 duckdb -list -c "SELECT node_id, kind, value FROM 'values.parquet' WHERE depth = 2"
 ```
 
-The library writes the same `Node` iterator, without a JSON round trip:
+The separate Python iterator writer requires `krang[parquet]` (PyArrow):
 
 ```python
 from pathlib import Path
@@ -306,14 +437,23 @@ and closes the stream.
 
 ## Boundaries of this version
 
-- XML is read incrementally with Expat. Text, including indentation and tails,
+- The CLI scans files with DuckDB `read_blob` and binds stdin as a BLOB.
+  The Python UDF builds a complete list **per input value**, including all
+  matches for `--documents`. XPath uses an in-memory projection of the
+  parsed tree; JSONPath runs on the decoded JSON, not DuckDB's normalized
+  JSON values. For large collections prefer row-oriented `--sql` inputs.
+  This is not bounded-memory streaming of one huge file.
+- DuckDB expands the lists and writes database tables or uses COPY for
+  Parquet, CSV and TSV. JSON Lines and tree output render fetched batches
+  in Python to preserve number tokens, booleans and escaped surrogates.
+- In the direct Python iterator, XML is read incrementally with Expat. Text, including indentation and tails,
   is coalesced between markup boundaries, not stripped. Memory includes the
   open ancestry, a batch of nodes, and the current text run. DTDs are rejected;
   external entities are never fetched.
 - JSON is decoded **one whole document at a time** with Python's JSON decoder,
   then walked iteratively. Duplicate keys, order, and empty containers survive.
   Decoder nesting limits and Python's `Decimal` exponent range apply. A root
-  array is one document, not a batch. JSON Lines is output, not input.
+  array is one document unless selected. Use DuckDB readers via `--sql` for JSON Lines input.
 - Consume the iterator to exhaustion to validate the whole document. Invalid or
   unsupported documents raise `krang.ShredError`; file errors raise `OSError`.
   The CLI reports errors on stderr and exits nonzero. Discard partial output on

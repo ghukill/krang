@@ -1,0 +1,32 @@
+"""Run the DuckDB 2.x CLI against an in-memory Python instance with krang()."""
+
+import secrets
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import duckdb
+
+from ._duckdb import _ROWS_MACRO, register_udf
+
+
+def shell(argv: list[str]) -> int:
+    with duckdb.connect() as db, TemporaryDirectory() as tmp:
+        register_udf(db)
+        # The remote CLI has its own session. Put the macro in the shared
+        # in-memory catalog, not just the registering session's temp schema.
+        db.execute("CREATE MACRO main." + _ROWS_MACRO)
+        db.execute("LOAD quack")
+        # Only listen on loopback. The server lives for the duration of the CLI.
+        token = secrets.token_hex(32)
+        [(uri, _, _)] = db.execute(
+            f"CALL quack_serve('quack:127.0.0.1:0', token = '{token}')"
+        ).fetchall()
+        # Keep the temporary credential out of argv and interactive history.
+        init = Path(tmp) / "connect.sql"
+        init.write_text(
+            f".bail on\nATTACH '{uri}' AS krang_db (TOKEN '{token}');\n"
+            "CONNECT krang_db;\n.bail off\n",
+            encoding="utf-8",
+        )
+        return subprocess.call(["duckdb", "-init", str(init), *argv])
