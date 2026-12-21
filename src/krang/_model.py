@@ -45,7 +45,7 @@ class ShredError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Node:
-    """One occurrence. IDs start at zero; positions start at one."""
+    """One occurrence. Node IDs start at zero; document IDs and positions at one."""
 
     node_id: int
     parent_id: int | None
@@ -59,6 +59,7 @@ class Node:
     namespace: str | None = None
     prefix: str | None = None
     namespace_declarations: dict[str, str] | None = None
+    document_id: int = 1
 
     def to_dict(self) -> dict:
         """A shallow row, retaining Python numeric types."""

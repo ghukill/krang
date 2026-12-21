@@ -1,6 +1,8 @@
 # Krang
 
-Shred one XML, JSON, CSV, TSV, HTML, YAML or TOML document into a stream of nodes.
+Shred XML, JSON, CSV, TSV, HTML, YAML or TOML into a stream of nodes.
+Treat the whole input as one document or [select documents](#selecting-documents)
+inside a larger file.
 No schema, field mapping or database required. Each occurrence gets a parent
 pointer, so you can ask new questions later without parsing a flattened key or
 reopening the document. A string containing another document? [Shred it in
@@ -80,19 +82,66 @@ and `b` to their own parent, then concatenates their text in document order.
 
 ```sh
 uv run krang examples/record.xml | duckdb -list -f examples/title.sql
-# node_id|title
-# 7|Cats : a history /
+# document_id|node_id|title
+# 1|7|Cats : a history /
 ```
 
 ## Install
 
-Krang requires Python 3.11+ and installs the DuckDB Python library by default.
+Krang requires Python 3.11+. DuckDB, XPath and JSONPath support are included.
 The DuckDB CLI and `jq` are separate, optional tools. HTML, YAML and TOML input
 and Parquet output require extras.
 
 From a neighboring Python project, `uv add ../krang` installs both the library
 and `uv run krang`. For a standalone command, run `uv tool install .` in this
 checkout. `python -m krang` works in an environment with Krang installed.
+
+## Selecting documents
+
+By default, even a JSON array is **one** document. Use `--documents` to shred
+each match as a standalone document instead. The wrapper and unmatched siblings
+are omitted. For example, these commands each produce three documents:
+
+```sh
+uv run krang examples/animals.xml --documents '/foo/bar' --to tree
+uv run krang examples/animals.json --documents '$.foo.bar[*]' -o bars.duckdb
+printf '<main><p>A<p>B<p>C' | uv run --extra html krang -f html --documents 'main > p' --to tree
+```
+
+```python
+from krang import shred
+
+for node in shred(b'{"results":[{"title":"Cats"},{"title":"Dogs"}]}',
+                  documents="$.results[*]"):
+    if node.name == "title":
+        print(node.document_id, node.node_id, node.value)
+# 1 2 Cats
+# 2 2 Dogs
+```
+
+- **XML (XPath 1.0):** select elements, e.g. `//record[@type="book"]`.
+  Prefixes declared on the input root are available in the query. Unprefixed
+  names match no-namespace elements. For a default namespace, try
+  `/*/*[local-name()="record" and namespace-uri()="urn:books"]`. Selected
+  roots carry inherited namespace bindings. Text after the element is excluded.
+- **JSON (JSONPath):** select any values, e.g. `$[*]` or `$.results[?@.active == true]`.
+  A selected value has no enclosing member name or array index. Named steps
+  and wildcards preserve duplicate occurrences. Filters use the query engine's
+  numeric comparisons and last-key lookup; output preserves exact number tokens
+  and duplicate keys.
+- **HTML (CSS, requires `krang[html]`):** select elements in the parsed HTML5
+  tree, e.g. `article.result`. No new `html` or `body` wrapper is added.
+
+Matches are emitted in selector order, including overlapping matches. Each
+starts at `0 document` and has its own one-based `document_id`. The tree
+display labels these roots `0 document [1]`, `0 document [2]`, etc.
+Embedded rules are relative to each match; embedded nodes keep the containing
+document's ID. Invalid selectors, unsupported input formats and zero matches
+are errors.
+
+Simple absolute XML paths like `/collection/record` or `/collection/*` stream
+as the file is read. Other XPath queries (including `//record`, predicates
+and prefixed names), JSONPath and CSS require the input in memory.
 
 ## Input formats
 
@@ -137,17 +186,19 @@ print([n.value for n in nodes if n.kind == "text" and n.parent_id in bar_ids])
 # ['42'] — not the 99 in the next bar, or the 42 in the note
 ```
 
-`shred(source, *, format=None, embedded=(), on_skip=None)` accepts literal `str`
-or `bytes`, a `Path`, or an open binary or text stream. Caller-owned streams
+`shred(source, *, format=None, documents=None, embedded=(), on_skip=None)` accepts
+literal `str` or `bytes`, a `Path`, or an open stream. Caller-owned streams
 stay open. Omit the CLI filename or use `-` for stdin.
 
-`shred` yields `Node` objects in preorder. You only need `list()` for random
-access. IDs are contiguous within a document, so a complete list can be
-indexed by `node_id`. Supply your own document ID when combining shreds.
+`shred` yields `Node` objects in preorder. Within each document, node IDs are
+contiguous and start at zero. **Join on both `document_id` and `node_id`**
+when looking up a parent by `parent_id`. Supply an additional source ID when
+combining separate invocations.
 
 | Field | Meaning |
 |---|---|
-| `node_id`, `parent_id`, `depth` | Outer document is ID 0 at depth 0, with no parent. |
+| `document_id` | One-based document number within this invocation; 1 without `--documents`. |
+| `node_id`, `parent_id`, `depth` | Each outer document has node ID 0 at depth 0, with no parent. |
 | `relationship` | `child`, `attribute`, `member`, `item`, `key`, `value`, `embedded`, or `None` for the outer document. |
 | `position` | One-based within the parent and relationship. No position for attributes or the outer document. |
 | `kind` | `document`; `element`, `attribute`, `text`, `comment`, `processing-instruction`; `object`, `array`, `string`, `number`, `boolean`, `null`; see [input formats](#input-formats) for additional kinds. |
@@ -252,7 +303,7 @@ or open text streams (use `newline=""`). Caller-owned streams stay open.
 
 The writer creates a **new** database with one `nodes` table, using the same
 columns and value representation as [Parquet](#parquet), including a map for
-namespace declarations. Use `ORDER BY node_id` to read document order.
+namespace declarations. Use `ORDER BY document_id, node_id` to read document order.
 No stdout, append or overwrite.
 
 ```sh
@@ -289,7 +340,7 @@ write_parquet(shred(Path("examples/record.xml")), "record.parquet")
 ```
 
 `write_parquet(nodes, destination, *, row_group_size=100_000)` consumes the
-iterator in batches. Pass one complete shred per file; IDs are document-local.
+iterator in batches. Pass one complete invocation per file.
 It writes Zstandard (level 3), Parquet 2.6 logical types and **2.0 data pages**.
 The file has one row per node in preorder and the same columns as `Node`:
 
@@ -310,10 +361,11 @@ and closes the stream.
   is coalesced between markup boundaries, not stripped. Memory includes the
   open ancestry, a batch of nodes, and the current text run. DTDs are rejected;
   external entities are never fetched.
-- JSON is decoded **one whole document at a time** with Python's JSON decoder,
+- JSON is decoded **one whole input at a time** with Python's JSON decoder,
   then walked iteratively. Duplicate keys, order, and empty containers survive.
   Decoder nesting limits and Python's `Decimal` exponent range apply. A root
-  array is one document, not a batch. JSON Lines is output, not input.
+  array is one document unless you select its items. JSON Lines is output,
+  not input.
 - Consume the iterator to exhaustion to validate the whole document. Invalid or
   unsupported documents raise `krang.ShredError`; file errors raise `OSError`.
   The CLI reports errors on stderr and exits nonzero. Discard partial output on

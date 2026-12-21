@@ -12,7 +12,8 @@ _CREATE = """
 CREATE TABLE nodes (
     node_id BIGINT, parent_id BIGINT, relationship VARCHAR, position BIGINT,
     depth INTEGER, kind VARCHAR, name VARCHAR, value VARCHAR, number_token VARCHAR,
-    namespace VARCHAR, prefix VARCHAR, namespace_declarations MAP(VARCHAR, VARCHAR)
+    namespace VARCHAR, prefix VARCHAR, namespace_declarations MAP(VARCHAR, VARCHAR),
+    document_id BIGINT
 )
 """
 # Bind a list per column, not one query per node. Decode only the namespace

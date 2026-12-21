@@ -7,9 +7,10 @@ from os import PathLike
 from typing import Protocol, cast, get_args
 
 from ._csv import parse_csv, parse_tsv
+from ._documents import select_elements
 from ._embedded import Rule, decode, index_rules
 from ._html import parse_html
-from ._json import parse_json
+from ._json import parse_json, select_json
 from ._model import Format, Node, ShredError, Step, with_paths
 from ._toml import parse_toml
 from ._xml import parse_xml
@@ -73,18 +74,24 @@ def _detect(chunks: Iterator[bytes | str]) -> tuple[Format, Iterator[bytes | str
     raise ShredError("empty document")
 
 
-def _document(source: str | bytes | _Reader, format: Format | None) -> Iterator[Node]:
+def _documents(
+    source: str | bytes | _Reader, format: Format | None, selector: str | None
+) -> Iterator[Iterator[Node]]:
     chunks = _chunks(source)
     if format is None:
         format, chunks = _detect(chunks)
     elif format not in get_args(Format):
         raise ValueError(f"unknown format: {format!r}")
 
-    yield Node(0, None, None, None, 0, "document")
+    if selector is not None and format not in ("xml", "json", "html"):
+        raise ShredError("document selection requires XML, JSON or HTML input")
     if format == "xml":
-        yield from parse_xml(chunks)
+        nodes = parse_xml(chunks)
     elif format == "json":
-        yield from parse_json(_read_all(chunks))
+        if selector is not None:
+            yield from select_json(_read_all(chunks), selector)
+            return
+        nodes = parse_json(_read_all(chunks))
     else:
         data = _read_all(chunks)
         try:
@@ -95,7 +102,12 @@ def _document(source: str | bytes | _Reader, format: Format | None) -> Iterator[
             )
         except UnicodeDecodeError as exc:
             raise ShredError(f"invalid UTF-8 for {format}: {exc}") from exc
-        yield from _TEXT_PARSERS[format](text)
+        nodes = _TEXT_PARSERS[format](text)
+
+    if selector is None:
+        yield nodes
+    else:
+        yield from select_elements(nodes, selector, html=format == "html")
 
 
 def _expand(
@@ -135,7 +147,7 @@ def _expand(
         try:
             # Don't publish a prefix if the last byte invalidates this child.
             data = decode(current.value, rule.handlers)
-            parsed = list(_document(data, rule.format))
+            parsed = list(shred(data, format=rule.format))
         except ShredError as exc:
             if on_skip is not None:
                 on_skip(current.node_id, str(exc))
@@ -150,10 +162,15 @@ def shred(
     source: Source,
     *,
     format: Format | None = None,
+    documents: str | None = None,
     embedded: Iterable[Rule] = (),
     on_skip: _Skip | None = None,
 ) -> Iterator[Node]:
-    """Yield a single preorder starting with document node 0.
+    """Yield one preorder per document, each starting with document node 0.
+
+    With documents, select XML elements by XPath, JSON values by JSONPath,
+    or HTML elements by CSS. Matches have consecutive document_id values
+    starting at 1. Zero matches raise ShredError. Rules apply within each match.
 
     Strings and bytes are literal documents. Pass a Path or an open stream for
     files. Auto-detection distinguishes only XML and JSON. Explicit embedded
@@ -163,11 +180,22 @@ def shred(
     """
     if isinstance(source, PathLike):
         with open(source, "rb") as stream:
-            yield from shred(stream, format=format, embedded=embedded, on_skip=on_skip)
+            yield from shred(
+                stream,
+                format=format,
+                documents=documents,
+                embedded=embedded,
+                on_skip=on_skip,
+            )
         return
     rules = index_rules(embedded)
-    nodes = _document(source, format)
-    if rules:
-        yield from _expand(nodes, rules, on_skip)
-    else:
-        yield from nodes
+    if documents is not None and not documents.strip():
+        raise ShredError("empty documents selector")
+    document_id = 0
+    for document_id, content in enumerate(_documents(source, format, documents), 1):
+        nodes = chain((Node(0, None, None, None, 0, "document"),), content)
+        expanded = _expand(nodes, rules, on_skip) if rules else nodes
+        for node in expanded:
+            yield node if document_id == 1 else replace(node, document_id=document_id)
+    if not document_id:
+        raise ShredError(f"no documents matched {documents!r}")

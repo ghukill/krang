@@ -90,7 +90,7 @@ def _tree_line(node: Node) -> str:
 def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(
         prog="krang",
-        description="Shred one structured document into an ordered stream of nodes.",
+        description="Shred one or more documents from a single input into an ordered stream of nodes.",
         epilog=(
             "Formats default to file extensions, then XML/JSON detection and JSON Lines output. "
             "Parquet requires krang[parquet]. DuckDB needs a new file."
@@ -112,6 +112,11 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         metavar="FORMAT",
         choices=("auto", *_INPUTS),
         help=", ".join((*_INPUTS, "auto")),
+    )
+    inputs.add_argument(
+        "--documents",
+        metavar="SELECTOR",
+        help="shred each match separately: XPath (XML), JSONPath (JSON), or CSS (HTML)",
     )
     inputs.add_argument(
         "--format", dest="reader", choices=_INPUTS, help=argparse.SUPPRESS
@@ -185,7 +190,13 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("output must not be the input file")
             if args.embedded and target.samefile(args.embedded):
                 parser.error("output must not be the rules file")
-        nodes = shred(source, format=args.reader, embedded=rules, on_skip=_skip)
+        nodes = shred(
+            source,
+            format=args.reader,
+            documents=args.documents,
+            embedded=rules,
+            on_skip=_skip,
+        )
         if target is None and isinstance(sys.stdout, TextIOWrapper):
             # csv.writer supplies its own line endings, including on Windows.
             sys.stdout.reconfigure(encoding="utf-8", errors="strict", newline="")
@@ -202,7 +213,14 @@ def main(argv: list[str] | None = None) -> int:
             render = _tree_line if args.writer == "tree" else Node.to_json
             with text_output(target or sys.stdout) as stream:
                 for node in nodes:
-                    print(render(node), file=stream)
+                    line = render(node)
+                    if (
+                        args.writer == "tree"
+                        and args.documents is not None
+                        and node.depth == 0
+                    ):
+                        line += f" [{node.document_id}]"
+                    print(line, file=stream)
         sys.stdout.flush()
     except BrokenPipeError:
         # A consumer like `head` finished early. Avoid a second flush at exit.
