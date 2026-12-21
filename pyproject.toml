@@ -1,6 +1,6 @@
 [project]
 name = "krang"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shred structured documents into an ordered stream of queryable nodes"
 readme = "README.md"
 authors = [

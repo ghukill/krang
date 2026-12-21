@@ -1,5 +1,24 @@
 # Krang
 
+```text
+               .-~~~~-._.-~~~~-.
+           .--'  .--.  |  .--.  '--.
+         .'   .-'    ) | (    '-.   '.
+        (   .'  .---'  |  '--.   )    )
+       .-' (   (    .-' '-.   '-'  ) '-.
+      (   .-'   '--'       '---.  (     )
+       ) (     .-.           .-. `-'   (
+      (   '--.( o )         ( o ).--'   )
+       )  .    '-'    \_/    '-'    .  (
+     .'  ( `-.._               _..-' )  '.
+    (  .-' (____'~~~~\   /~~~~'____) '-.  )
+     \ `-._ `=========\_/========='   _.' /
+      `--. )          | |           ( .-'
+         `'        ___|_|___         `'
+                 .'    |    '.
+               (o)    (o)    (o)
+```
+
 Turn hierarchical documents into ordered, typed node rows in DuckDB.
 Each occurrence gets a parent pointer, so you can ask new questions without
 parsing a flattened key or reopening the document. A string containing another
@@ -297,6 +316,10 @@ it doesn't just change the delimiter. Both writers emit a header with the
 or open text streams (use `newline=""`). Caller-owned streams stay open.
 
 ## DuckDB
+
+**New in 0.2.0:** DuckDB now handles input, compute, and output. It reads
+source documents, runs the Krang UDF to shred them into nodes, and writes
+the rows directly to tables or files.
 
 ### Shred a column with SQL (experimental)
 
