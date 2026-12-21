@@ -75,7 +75,10 @@ def _detect(chunks: Iterator[bytes | str]) -> tuple[Format, Iterator[bytes | str
 
 
 def _documents(
-    source: str | bytes | _Reader, format: Format | None, selector: str | None
+    source: str | bytes | _Reader,
+    format: Format | None,
+    selector: str | None,
+    namespaces: dict[str, str],
 ) -> Iterator[Iterator[Node]]:
     chunks = _chunks(source)
     if format is None:
@@ -107,7 +110,9 @@ def _documents(
     if selector is None:
         yield nodes
     else:
-        yield from select_elements(nodes, selector, html=format == "html")
+        yield from select_elements(
+            nodes, selector, html=format == "html", namespaces=namespaces
+        )
 
 
 def _expand(
@@ -162,15 +167,10 @@ def shred(
     source: Source,
     *,
     format: Format | None = None,
-    documents: str | None = None,
     embedded: Iterable[Rule] = (),
     on_skip: _Skip | None = None,
 ) -> Iterator[Node]:
-    """Yield one preorder per document, each starting with document node 0.
-
-    With documents, select XML elements by XPath, JSON values by JSONPath,
-    or HTML elements by CSS. Matches have consecutive document_id values
-    starting at 1. Zero matches raise ShredError. Rules apply within each match.
+    """Yield a single preorder starting with document node 0.
 
     Strings and bytes are literal documents. Pass a Path or an open stream for
     files. Auto-detection distinguishes only XML and JSON. Explicit embedded
@@ -180,22 +180,22 @@ def shred(
     """
     if isinstance(source, PathLike):
         with open(source, "rb") as stream:
-            yield from shred(
-                stream,
-                format=format,
-                documents=documents,
-                embedded=embedded,
-                on_skip=on_skip,
-            )
+            yield from shred(stream, format=format, embedded=embedded, on_skip=on_skip)
         return
     rules = index_rules(embedded)
-    if documents is not None and not documents.strip():
-        raise ShredError("empty documents selector")
-    document_id = 0
-    for document_id, content in enumerate(_documents(source, format, documents), 1):
+    for nodes in _shreds(source, format, None, {}, rules, on_skip):
+        yield from nodes
+
+
+def _shreds(
+    source: str | bytes | _Reader,
+    format: Format | None,
+    selector: str | None,
+    namespaces: dict[str, str],
+    rules: dict[tuple[Step, ...], Rule],
+    on_skip: _Skip | None,
+) -> Iterator[Iterator[Node]]:
+    """Keep document boundaries outside Node; expand embeddings after selection."""
+    for content in _documents(source, format, selector, namespaces):
         nodes = chain((Node(0, None, None, None, 0, "document"),), content)
-        expanded = _expand(nodes, rules, on_skip) if rules else nodes
-        for node in expanded:
-            yield node if document_id == 1 else replace(node, document_id=document_id)
-    if not document_id:
-        raise ShredError(f"no documents matched {documents!r}")
+        yield _expand(nodes, rules, on_skip) if rules else nodes

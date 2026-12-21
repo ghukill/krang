@@ -66,7 +66,6 @@ def _write_file(nodes: Iterable[Node], path: Path, row_group_size: int) -> None:
             ("namespace", text),
             ("prefix", text),
             ("namespace_declarations", pa.map_(text, text)),
-            ("document_id", pa.int64()),
         ]
     )
     getters = [

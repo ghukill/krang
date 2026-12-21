@@ -1,33 +1,33 @@
 """Use an element tree for queries, but emit the original occurrences, not a reparse."""
 
-import re
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
-from itertools import groupby
 from xml.etree import ElementTree as ET
 
 from ._model import Node, ShredError
 
 
-def _tag(node: Node) -> str:
+def _tag(node: Node, html: bool) -> str:
     assert node.name is not None
+    if html and node.namespace == "http://www.w3.org/1999/xhtml":
+        return node.name
     return f"{{{node.namespace}}}{node.name}" if node.namespace else node.name
 
 
-def _tree(nodes: list[Node]) -> tuple[ET.Element, dict[ET.Element, int]]:
+def _tree(nodes: list[Node], html: bool) -> tuple[ET.Element, dict[ET.Element, int]]:
     # The parsers have already handled XML validation, HTML recovery and names.
     # Only elements can be selected, but predicates may inspect other children.
     elements: dict[int, ET.Element] = {}
     for node in nodes:
         if node.kind == "element":
-            el = ET.Element(_tag(node))
+            el = ET.Element(_tag(node, html))
             elements[node.node_id] = el
             if node.parent_id:
                 elements[node.parent_id].append(el)
         elif node.parent_id in elements:
             parent = elements[node.parent_id]
             if node.kind == "attribute":
-                parent.set(_tag(node), str(node.value))
+                parent.set(_tag(node, html), str(node.value))
             elif node.kind == "text":
                 if len(parent):
                     parent[-1].tail = str(node.value)
@@ -52,17 +52,6 @@ def _xpath(root: ET.Element, selector: str, namespaces: dict[str, str]):
     if not isinstance(result, list):
         raise ShredError("XPath must select elements")
     return result
-
-
-def _css(root: ET.Element, selector: str) -> Iterator[ET.Element]:
-    import cssselect2
-
-    try:
-        tree = cssselect2.ElementWrapper.from_html_root(root)
-        for match in tree.query_all(selector):
-            yield match.etree_element
-    except (cssselect2.SelectorError, RecursionError, SyntaxError, ValueError) as exc:
-        raise ShredError(f"invalid CSS selector: {exc}") from exc
 
 
 def _subtree(nodes: Iterator[Node], ancestors: Iterable[Node]) -> Iterator[Node]:
@@ -92,45 +81,14 @@ def _subtree(nodes: Iterator[Node], ancestors: Iterable[Node]) -> Iterator[Node]
         )
 
 
-def _stream_path(source: Iterable[Node], steps: list[str]) -> Iterator[Iterator[Node]]:
-    # An absolute child path can never select overlapping subtrees. Group the
-    # preorder by matched root, consuming each group before reading the next.
-    path: list[Node] = []
-    selected = None
-
-    def group(node: Node) -> int | None:
-        nonlocal selected
-        if node.depth <= len(steps):
-            selected = None
-            del path[node.depth - 1 :]
-            if node.kind == "element":
-                path.append(node)
-                if len(path) == len(steps) and all(
-                    name == "*" or name == _tag(el) for name, el in zip(steps, path)
-                ):
-                    selected = node.node_id
-        return selected
-
-    for match, group_nodes in groupby(source, group):
-        if match is not None:
-            yield _subtree(group_nodes, path[:-1])
-
-
 def select_elements(
-    source: Iterable[Node], selector: str, *, html: bool
+    source: Iterable[Node], selector: str, *, html: bool, namespaces: dict[str, str]
 ) -> Iterator[Iterator[Node]]:
-    if not html and re.fullmatch(r"(?:/(?:[A-Za-z_][\w.-]*|\*))+", selector):
-        yield from _stream_path(source, selector[1:].split("/"))
-        return
     nodes = list(source)  # Parser output starts at ID 1 (no document node).
-    root, ids = _tree(nodes)
-    if html:
-        matches = _css(root, selector)
-    else:
-        declarations = nodes[ids[root] - 1].namespace_declarations or {}
-        namespaces = {k: v for k, v in declarations.items() if k}
-        matches = _xpath(root, selector, namespaces)
-    for element in matches:
+    root, ids = _tree(nodes, html)
+    declarations = nodes[ids[root] - 1].namespace_declarations or {}
+    bindings = {k: v for k, v in declarations.items() if k}
+    for element in _xpath(root, selector, bindings | namespaces):
         if not ET.iselement(element) or element not in ids:
             raise ShredError("XPath must select elements")
         start = ids[element]

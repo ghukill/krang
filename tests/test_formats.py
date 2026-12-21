@@ -34,10 +34,8 @@ class TestFormats(unittest.TestCase):
             list(shred('"unfinished', format="tsv"))
 
     def test_optional_parsers_report_install_hint(self):
-        with patch.dict(
-            "sys.modules", {"yaml": None, "html5lib": None, "tomlkit": None}
-        ):
-            for fmt in ("html", "yaml", "toml"):
+        with patch.dict("sys.modules", {"yaml": None, "tomlkit": None}):
+            for fmt in ("yaml", "toml"):
                 with (
                     self.subTest(fmt=fmt),
                     self.assertRaisesRegex(ImportError, rf"krang\[{fmt}\]"),
@@ -63,7 +61,6 @@ class TestFormats(unittest.TestCase):
                     [n.to_dict() for n in shred(data, format=fmt)],
                 )
 
-    @unittest.skipUnless(find_spec("html5lib"), "requires krang[html]")
     def test_html5_tree_not_xml(self):
         html = (
             '<!DOCTYPE html SYSTEM "unused"><!--before--><p>a &amp; b<br>after'

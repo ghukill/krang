@@ -1,4 +1,4 @@
-"""The command line is a consumer of the same public iterator as library users."""
+"""Run the Krang DuckDB pipeline or open a UDF-enabled DuckDB shell."""
 
 from __future__ import annotations
 
@@ -10,18 +10,10 @@ from io import TextIOWrapper
 from pathlib import Path
 from typing import get_args
 
-from . import (
-    Format,
-    Node,
-    Rule,
-    Step,
-    shred,
-    write_csv,
-    write_duckdb,
-    write_parquet,
-    write_tsv,
-)
-from ._output import text_output
+import duckdb
+
+from . import Format, Node, Rule, Step, register_udf
+from ._pipeline import destination, export, node_query
 
 _INPUTS = get_args(Format)
 _INPUT_SUFFIXES = {fmt: fmt for fmt in _INPUTS} | {"htm": "html", "yml": "yaml"}
@@ -90,10 +82,10 @@ def _tree_line(node: Node) -> str:
 def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(
         prog="krang",
-        description="Shred one or more documents from a single input into an ordered stream of nodes.",
+        description="Shred documents into node rows with DuckDB. Use krang shell for interactive SQL.",
         epilog=(
             "Formats default to file extensions, then XML/JSON detection and JSON Lines output. "
-            "Parquet requires krang[parquet]. DuckDB needs a new file."
+            "DuckDB output requires a new file."
         ),
         allow_abbrev=False,
     )
@@ -106,17 +98,29 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         "-i", "--input", metavar="PATH", help="file or - for stdin (default)"
     )
     inputs.add_argument(
+        "--sql",
+        metavar="SELECT",
+        help="SELECT document and optionally document_id; attach INPUT as src (read-only)",
+    )
+    inputs.add_argument(
+        "--documents",
+        metavar="PATH",
+        help="one document per XPath (XML/HTML) or JSONPath match",
+    )
+    inputs.add_argument(
+        "--namespace",
+        action="append",
+        default=[],
+        metavar="PREFIX=URI",
+        help="XPath namespace binding (repeatable)",
+    )
+    inputs.add_argument(
         "-f",
         "--from",
         dest="reader",
         metavar="FORMAT",
         choices=("auto", *_INPUTS),
         help=", ".join((*_INPUTS, "auto")),
-    )
-    inputs.add_argument(
-        "--documents",
-        metavar="SELECTOR",
-        help="shred each match separately: XPath (XML), JSONPath (JSON), or CSS (HTML)",
     )
     inputs.add_argument(
         "--format", dest="reader", choices=_INPUTS, help=argparse.SUPPRESS
@@ -160,9 +164,17 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         if args.output is not None:
             parser.error("--parquet cannot be combined with --output")
         args.output, args.writer = args.parquet, "parquet"
+    if args.sql is not None and args.documents is not None:
+        parser.error("choose either --sql or --documents to define document boundaries")
+    args.namespaces = {}
+    for value in args.namespace:
+        prefix, _, uri = value.partition("=")
+        if not prefix or not uri:
+            parser.error("--namespace expects PREFIX=URI")
+        args.namespaces[prefix] = uri
     args.file = args.input or args.file or "-"
     args.output = args.output or "-"
-    if args.reader is None:
+    if args.reader is None and args.sql is None:
         args.reader = _INPUT_SUFFIXES.get(Path(args.file).suffix[1:].lower())
     elif args.reader == "auto":
         args.reader = None
@@ -175,8 +187,17 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser, args = _arguments(sys.argv[1:] if argv is None else argv.copy())
-    source = sys.stdin.buffer if args.file == "-" else Path(args.file)
+    argv = sys.argv[1:] if argv is None else argv.copy()
+    if argv and argv[0] in ("shell", "--shell"):
+        from ._shell import shell
+
+        try:
+            return shell(argv[1:])
+        except (OSError, duckdb.Error) as exc:
+            print(f"krang shell: {exc}", file=sys.stderr)
+            return 1
+    parser, args = _arguments(argv)
+    source = None if args.file == "-" else Path(args.file)
     target = None if args.output == "-" else Path(args.output)
     try:
         rules = ()
@@ -190,44 +211,28 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("output must not be the input file")
             if args.embedded and target.samefile(args.embedded):
                 parser.error("output must not be the rules file")
-        nodes = shred(
-            source,
-            format=args.reader,
-            documents=args.documents,
-            embedded=rules,
-            on_skip=_skip,
-        )
         if target is None and isinstance(sys.stdout, TextIOWrapper):
-            # csv.writer supplies its own line endings, including on Windows.
             sys.stdout.reconfigure(encoding="utf-8", errors="strict", newline="")
-        if args.writer == "duckdb":
-            assert target is not None
-            write_duckdb(nodes, target)
-        elif args.writer == "parquet":
-            write_parquet(nodes, target or sys.stdout.buffer)
-        elif args.writer == "csv":
-            write_csv(nodes, target or sys.stdout)
-        elif args.writer == "tsv":
-            write_tsv(nodes, target or sys.stdout)
-        else:
-            render = _tree_line if args.writer == "tree" else Node.to_json
-            with text_output(target or sys.stdout) as stream:
-                for node in nodes:
-                    line = render(node)
-                    if (
-                        args.writer == "tree"
-                        and args.documents is not None
-                        and node.depth == 0
-                    ):
-                        line += f" [{node.document_id}]"
-                    print(line, file=stream)
+        with destination(target, args.writer) as path:
+            database = str(path) if args.writer == "duckdb" else ":memory:"
+            with duckdb.connect(database) as db:
+                register_udf(
+                    db,
+                    documents=args.documents,
+                    namespaces=args.namespaces,
+                    embedded=rules,
+                    on_skip=_skip if rules else None,
+                    _binary_text=args.writer in ("jsonl", "tree"),
+                )
+                query, params = node_query(db, source, args.sql, args.reader or "auto")
+                export(db, query, params, args.writer, path, _tree_line)
         sys.stdout.flush()
     except BrokenPipeError:
         # A consumer like `head` finished early. Avoid a second flush at exit.
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), sys.stdout.fileno())
         return 0
-    except (OSError, ValueError, ImportError) as exc:
+    except (OSError, ValueError, ImportError, duckdb.Error) as exc:
         print(f"krang: {args.file}: {exc}", file=sys.stderr)
         return 1
     return 0
