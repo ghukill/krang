@@ -1,24 +1,5 @@
 # Krang
 
-```text
-               .-~~~~-._.-~~~~-.
-           .--'  .--.  |  .--.  '--.
-         .'   .-'    ) | (    '-.   '.
-        (   .'  .---'  |  '--.   )    )
-       .-' (   (    .-' '-.   '-'  ) '-.
-      (   .-'   '--'       '---.  (     )
-       ) (     .-.           .-. `-'   (
-      (   '--.( o )         ( o ).--'   )
-       )  .    '-'    \_/    '-'    .  (
-     .'  ( `-.._               _..-' )  '.
-    (  .-' (____'~~~~\   /~~~~'____) '-.  )
-     \ `-._ `=========\_/========='   _.' /
-      `--. )          | |           ( .-'
-         `'        ___|_|___         `'
-                 .'    |    '.
-               (o)    (o)    (o)
-```
-
 Turn hierarchical documents into ordered, typed node rows in DuckDB.
 Each occurrence gets a parent pointer, so you can ask new questions without
 parsing a flattened key or reopening the document. A string containing another
