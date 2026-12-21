@@ -1,4 +1,4 @@
-"""Optional DuckDB output: one complete shred in a new database."""
+"""DuckDB output: one complete shred in a new database."""
 
 from collections.abc import Iterable
 from itertools import islice
@@ -27,10 +27,7 @@ _INSERT = "INSERT INTO nodes SELECT " + ", ".join(
 
 def write_duckdb(nodes: Iterable[Node], destination: str | PathLike[str]) -> None:
     """Create a DuckDB file with a nodes table. Never replace an existing file."""
-    try:
-        import duckdb
-    except ImportError as exc:
-        raise ImportError("DuckDB output requires 'krang[duckdb]'") from exc
+    import duckdb
 
     with staged_file(Path(destination), replace=False) as staged:
         try:

@@ -93,7 +93,7 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         description="Shred one structured document into an ordered stream of nodes.",
         epilog=(
             "Formats default to file extensions, then XML/JSON detection and JSON Lines output. "
-            "Parquet and DuckDB require the corresponding extra. DuckDB needs a new file."
+            "Parquet requires krang[parquet]. DuckDB needs a new file."
         ),
         allow_abbrev=False,
     )

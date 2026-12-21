@@ -50,7 +50,7 @@ uv run krang examples/animals.json | jq 'select(.name == "value") | {parent_id, 
 uv run krang examples/record.xml -o record.csv
 uv run krang -i examples/animals.json -f json -t tsv -o -
 uv run --extra parquet krang examples/record.xml -o record.parquet
-uv run --extra duckdb krang examples/record.xml -o record.duckdb
+uv run krang examples/record.xml -o record.duckdb
 ```
 
 | | Input | Output |
@@ -84,11 +84,11 @@ uv run krang examples/record.xml | duckdb -list -f examples/title.sql
 # 7|Cats : a history /
 ```
 
-`jq` and the DuckDB CLI are optional consumers. XML, JSON, CSV, TSV, JSON Lines
-output and the tree display need only Python 3.11+. Other readers, Parquet
-and DuckDB output are optional.
-
 ## Install
+
+Krang requires Python 3.11+ and installs the DuckDB Python library by default.
+The DuckDB CLI and `jq` are separate, optional tools. HTML, YAML and TOML input
+and Parquet output require extras.
 
 From a neighboring Python project, `uv add ../krang` installs both the library
 and `uv run krang`. For a standalone command, run `uv tool install .` in this
@@ -250,13 +250,13 @@ or open text streams (use `newline=""`). Caller-owned streams stay open.
 
 ## DuckDB
 
-Install `krang[duckdb]` or use `uv run --extra duckdb`. The writer creates a
-**new** database with one `nodes` table, using the same columns and value
-representation as [Parquet](#parquet), including a map for namespace declarations.
-Use `ORDER BY node_id` to read document order. No stdout, append or overwrite.
+The writer creates a **new** database with one `nodes` table, using the same
+columns and value representation as [Parquet](#parquet), including a map for
+namespace declarations. Use `ORDER BY node_id` to read document order.
+No stdout, append or overwrite.
 
 ```sh
-uv run --extra duckdb krang examples/animals.xml -o animals.duckdb
+uv run krang examples/animals.xml -o animals.duckdb
 duckdb -readonly animals.duckdb -c "SELECT node_id, parent_id, value FROM nodes WHERE name = 'animal' ORDER BY node_id"
 ```
 
@@ -320,5 +320,5 @@ and closes the stream.
   failure; use `set -o pipefail` in shell pipelines.
 
 Run `uv run --all-extras python -m unittest` for the full suite, or
-`uv run python -m unittest` for the dependency-free subset. `uv build` builds
+`uv run python -m unittest` for the base install. `uv build` builds
 the distribution.

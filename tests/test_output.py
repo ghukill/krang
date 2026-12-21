@@ -3,10 +3,10 @@ import io
 import json
 import unittest
 from dataclasses import fields
-from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+
+import duckdb
 
 from krang import Node, ShredError, shred, write_csv, write_duckdb, write_tsv
 from tests.test_cli import cli
@@ -64,20 +64,8 @@ class TestDelimited(unittest.TestCase):
                 )
 
 
-class TestDuckDBOptions(unittest.TestCase):
-    def test_missing_extra(self):
-        with (
-            patch.dict("sys.modules", {"duckdb": None}),
-            self.assertRaisesRegex(ImportError, r"krang\[duckdb\]"),
-        ):
-            write_duckdb(shred("true"), "unused.duckdb")
-
-
-@unittest.skipUnless(find_spec("duckdb"), "requires krang[duckdb]")
 class TestDuckDB(unittest.TestCase):
     def test_cli_xml_schema_and_existing_database(self):
-        import duckdb
-
         data = b'<x xmlns="urn:x" xmlns:a="urn:a"><a:b attr=""/></x>'
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "result.duckdb"
@@ -99,8 +87,6 @@ class TestDuckDB(unittest.TestCase):
                 )
 
     def test_json_tokens_and_batches(self):
-        import duckdb
-
         data = (
             '{"x":false,"x":"false","x":null,"x":"","x":-0,"x":1.2300e+400,"y":['
             + "0," * 10000
