@@ -71,11 +71,14 @@ class TestDuckDB(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"overwrite", result.stderr)
             with duckdb.connect(str(path), read_only=True) as db:
-                self.assertEqual(db.execute("SHOW TABLES").fetchall(), [("nodes",)])
+                self.assertEqual(
+                    db.execute("SHOW TABLES").fetchall(),
+                    [("nodes",), ("pathways",), ("variants",)],
+                )
                 query = db.execute("SELECT * FROM nodes ORDER BY node_id")
                 self.assertEqual(
                     [col[0] for col in query.description],
-                    [f.name for f in fields(Node)],
+                    [*(f.name for f in fields(Node)), "variant_id"],
                 )
                 self.assertEqual(
                     query.fetchall(), shred(data).order("node_id").fetchall()

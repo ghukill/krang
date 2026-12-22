@@ -154,7 +154,10 @@ class TestPipeline(unittest.TestCase):
             result = cli("--sql", sql, "-o", target)
             self.assertEqual(result.returncode, 0, result.stderr)
             with duckdb.connect(str(target), read_only=True) as db:
-                self.assertEqual(db.execute("SHOW TABLES").fetchall(), [("nodes",)])
+                self.assertEqual(
+                    db.execute("SHOW TABLES").fetchall(),
+                    [("nodes",), ("pathways",), ("variants",)],
+                )
                 rows = db.execute(
                     "SELECT document_id, node_id, number_token FROM nodes WHERE node_id=1 ORDER BY document_id"
                 ).fetchall()

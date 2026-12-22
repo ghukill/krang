@@ -20,7 +20,9 @@ def cli(*args, data=b""):
 class TestCLI(unittest.TestCase):
     def test_stdin_and_filename_match_library(self):
         path = Path(__file__).resolve().parents[1] / "examples" / "animals.xml"
-        expected = shred(path).order("node_id").to_dicts()
+        expected = (
+            shred(path).project("* EXCLUDE (variant_id)").order("node_id").to_dicts()
+        )
         for result in (
             cli(path),
             cli("-", data=path.read_bytes()),

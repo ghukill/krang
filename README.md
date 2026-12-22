@@ -66,11 +66,13 @@ write a file and `--from` / `--to` to specify formats independently.
 
 ```sh
 uv run krang examples/animals.xml --to tree
+uv run krang examples/animals.xml --pathways
 uv run krang examples/animals.json | jq 'select(.name == "value") | {parent_id, kind, value}'
 uv run krang examples/record.xml -o record.csv
 uv run krang -i examples/animals.json -f json -t tsv -o -
 uv run krang examples/record.xml -o record.parquet
 uv run krang examples/record.xml -o record.duckdb
+uv run krang examples/record.xml -o record/
 ```
 
 | | Input | Output |
@@ -86,13 +88,34 @@ extension, input detection distinguishes XML from JSON and output defaults to
 JSON Lines. `--from auto` forces content detection regardless of extension.
 
 `--format`, `--tree` and `--parquet PATH` still work as aliases for `--from`,
-`--to tree` and `--to parquet -o PATH`. A bare `-t` still means tree unless
+`--to tree` and `--to parquet -o PATH`. [`--pathways`](#too-many-variants) shows
+the kinds of nodes in the input instead of the nodes themselves. A bare `-t` still means tree unless
 followed by an output format name.
 
 File outputs are staged beside the destination and published only on success.
-They replace existing files **except DuckDB**, which requires a new path.
+They replace existing files **except DuckDB and Parquet folders**, which require
+a new path. A folder ends with a slash.
 Don't use the input or rules file as the output. Check the exit status when
 piping stdout; it can be partial on failure.
+
+### Explore a database
+
+Browse what's in a DuckDB output, one [pathway](#pathways-and-variants) at a time:
+
+```sh
+uv run krang examples/record.xml -o record.duckdb
+uv run krang explore record.duckdb
+```
+
+Switch attributes on to split a path by their values, or off to group it back
+together. Attributes with few distinct values come first. Select a path to page
+through its values and copy the SQL behind them. If the `nodes` table has a
+`source` column, you can browse one source at a time.
+
+This is a local viewer (experimental). It opens the file read-only and prints a
+private URL on 127.0.0.1. Nothing is uploaded. Only open databases you trust.
+**Ctrl-C** stops it. Use `--no-browser` to open the URL yourself or `--port 8765`
+to choose a port.
 
 ### Python
 
@@ -113,7 +136,20 @@ Use a `Path` for a file. Strings and bytes are literal documents, not filenames.
 Open binary and text streams are read in full and left open. Each call runs
 the UDF once over the input and stores the results in a private in-memory
 DuckDB table. The relation keeps that database alive. Querying it again
-doesn't reread the source or repeat embedding callbacks.
+doesn't reread the source or repeat embedding callbacks. The same database holds
+the [pathways and variants](#pathways-and-variants) tables, which `query` can join:
+
+```python
+from krang import shred
+
+nodes = shred('<a><b type="food">Foo</b></a>')
+print(nodes.query("nodes", """
+    SELECT path, value FROM nodes
+    JOIN variants USING (variant_id) JOIN pathways USING (pathway_id)
+    WHERE kind = 'text'
+""").fetchall())
+# [('a/b', 'Foo')]
+```
 
 Select matches with `documents=` (and optionally `namespaces=`), or supply
 one trusted `sql=` query instead. The same [document boundaries](#choosing-documents)
@@ -225,6 +261,45 @@ shredder doesn't assign cross-record IDs or deduplicate repeated inserts.
 A SQL NULL payload contributes no nodes. Filter to the intended batch before
 inserting, and use the consumer's transaction and retry policy.
 
+#### Load nodes, pathways and variants
+
+`krang_layers(document, format)` returns all three layers of
+[pathways and variants](#pathways-and-variants) from one parse. Stage them, then
+insert each list into its own table:
+
+```sql
+CREATE TEMP TABLE shreds AS
+SELECT source, record_id, krang_layers(payload, fmt) AS layers FROM lake.records;
+
+INSERT INTO lake.nodes BY NAME
+SELECT source, record_id, unnest(layers.nodes, recursive := true) FROM shreds;
+
+INSERT INTO lake.pathways BY NAME
+SELECT DISTINCT ON (pathway_id) *
+FROM (SELECT unnest(layers.pathways, max_depth := 2) FROM shreds)
+WHERE pathway_id NOT IN (SELECT pathway_id FROM lake.pathways);
+
+INSERT INTO lake.variants BY NAME
+SELECT DISTINCT ON (variant_id) *
+FROM (SELECT unnest(layers.variants, max_depth := 2) FROM shreds)
+WHERE variant_id NOT IN (SELECT variant_id FROM lake.variants);
+```
+
+To create the tables on the first run, use `CREATE TABLE ... AS` and leave out the
+`WHERE`. Loads don't need to coordinate, because the IDs are hashes of what they
+describe. But two loads running at once can each add the same new definition, and
+DuckLake won't reject it. A plain join would then count values twice, so read
+through views:
+
+```sql
+CREATE VIEW lake.distinct_variants AS SELECT DISTINCT * FROM lake.variants;
+CREATE VIEW lake.distinct_pathways AS SELECT DISTINCT * FROM lake.pathways;
+```
+
+Skips apply to a whole session. Shred each kind of source with its own connection:
+`register_udf(db, variant_skip_attribute=["id", "parent"])`. `krang_layers` also
+follows the registered `documents=` selector, but takes none per call.
+
 #### Interactive SQL
 
 Registration isn't saved in a database file. Run `uv run krang shell` with a
@@ -266,6 +341,106 @@ uv run krang examples/record.xml | duckdb -list -f examples/title.sql
 # node_id|title
 # 7|Cats : a history /
 ```
+
+## Pathways and variants
+
+Nodes tell you what one document contains. Pathways and variants tell you what
+**kind of place** each node is in, across every document you've shredded.
+
+```xml
+<a>
+  <b id="foo" type="food">Foo</b>
+  <b id="bar" type="food">Bar</b>
+</a>
+```
+
+| Layer | Question | Here |
+|---|---|---|
+| **Pathway** | What structure is this? | `a/b`, once |
+| **Variant** | With which attribute values? | two: `id=foo type=food` and `id=bar type=food` |
+| **Node** | Which one, exactly? | every element, attribute and text, with its parent and position |
+
+DuckDB output has a table for each, and a [Parquet folder](#parquet) a file for each:
+
+- `nodes`: the [node columns](#node-columns) plus `variant_id`. Text and attributes
+  share the variant of the element they belong to. Only the outer document has none.
+- `variants`: `variant_id`, `pathway_id` and `attributes`, a list of
+  `{step, name, namespace, value}` for every element along the path. `step` counts
+  from 1 at the root element.
+- `pathways`: `pathway_id`, a readable `path`, and the exact `steps`. Match on
+  `steps` if a name could contain `/`, or if namespaces matter.
+
+So "the text of MARC 245 $a, whatever its indicators" needs no self-joins:
+
+```sql
+SELECT n.document_id, n.value
+FROM nodes n JOIN variants v USING (variant_id) JOIN pathways p USING (pathway_id)
+WHERE p.path = 'record/datafield/subfield'
+  AND [a.value FOR a IN v.attributes IF a.name = 'tag'] = ['245']
+  AND [a.value FOR a IN v.attributes IF a.name = 'code'] = ['a']
+  AND n.kind = 'text';
+```
+
+Repeats share a variant, so position isn't part of it. JSON has no attributes, so
+each JSON pathway has exactly one variant.
+
+### Too many variants?
+
+Every attribute counts by default, so something like `id` gives nearly every
+element a variant of its own. Ignore it when you query:
+
+```sql
+SELECT pathway_id, [a FOR a IN attributes IF a.name <> 'id'] AS kept, count(*) AS variants
+FROM variants GROUP BY ALL;
+```
+
+Naming the attributes to keep usually works better than naming the ones to drop:
+`IF a.name IN ('level', 'type')`.
+
+To see which attributes are worth skipping, print the pathways and variants
+instead of the nodes:
+
+```sh
+uv run krang examples/record.xml --pathways --variant-skip-attribute ind1 --variant-skip-attribute ind2
+```
+
+```text
+    hits
+       1  record xmlns="http://www.loc.gov/MARC21/slim"
+       1    controlfield @tag="001"
+       1    datafield @tag="245"
+       1      subfield @code="a"
+       1      subfield @code="b"
+       1      subfield @code="c"
+       1    datafield @tag="650"
+       1      subfield @code="a"
+       1      subfield @code="x"
+
+4 pathways, 9 variants
+
+attribute    values  variants if skipped
+@code             4                    6
+@tag              3                    7
+```
+
+Repeats become a count, and multiple documents add a `docs` column. The last table
+covers the ten attributes with the most values. Skipping one may not help until you
+also skip another that varies with it. This is a display, not a format to parse:
+long values are cut short.
+
+Once you know a source, leave the noise out when you shred it. **Skipped attributes
+stay in `nodes`**. They just don't create variants.
+
+```sh
+uv run krang finding-aid.xml --variant-skip-attribute id --variant-skip-attribute parent -o aid.duckdb
+```
+
+In Python, use `shred(path, variant_skip_attribute=["id", "parent"])`. Names are
+local names, match exactly (`ID` isn't `id`) and apply to every element.
+
+The IDs are 64-bit hashes of the definitions, so separate shreds of the same
+structure agree. A different skip list gives different variant IDs. Save a query by
+its path and attributes rather than by `variant_id`.
 
 ## Choosing documents
 
@@ -358,6 +533,7 @@ key alongside any match ID. Include those keys in joins and ordering.
 | `number_token` | Original JSON number spelling, e.g. `-0` or `1.2300e+400`. |
 | `namespace`, `prefix` | XML namespace URI and source prefix, when present. |
 | `namespace_declarations` | Local bindings on this element only. Empty prefix means default namespace; empty URI unsets it. |
+| `variant_id` | Only from `shred()`, `krang_layers`, DuckDB output and Parquet folders. See [pathways and variants](#pathways-and-variants). |
 
 ### Paths without string parsing
 
@@ -461,9 +637,10 @@ the null escaping and namespace encoding described above.
 
 ### DuckDB
 
-The CLI creates a **new** database with one `nodes` table, using the same
-columns and value representation as [Parquet](#parquet), including a map for
-namespace declarations. Order by `node_id` within each document.
+The CLI creates a **new** database with `nodes`, `pathways` and `variants` tables.
+`nodes` uses the same columns and value representation as [Parquet](#parquet),
+including a map for namespace declarations, plus the
+[`variant_id`](#pathways-and-variants) that links it to the other two. Order by `node_id` within each document.
 No stdout, append or overwrite.
 
 ```sh
@@ -471,8 +648,10 @@ uv run krang examples/animals.xml -o animals.duckdb
 duckdb -readonly animals.duckdb -c "SELECT node_id, parent_id, value FROM nodes WHERE name = 'animal' ORDER BY node_id"
 ```
 
-In Python, use `register_udf(db)` on a file-backed connection and
-`CREATE TABLE nodes AS SELECT ...` as in the [table example](#insert-nodes-from-a-table).
+In Python, use `register_udf(db)` on a file-backed connection and create the
+tables [with SQL](#load-nodes-pathways-and-variants). A
+[Parquet folder](#parquet) holds the same three. The other formats hold a single
+table, so they only contain nodes.
 
 ### Parquet
 
@@ -488,6 +667,30 @@ Parquet uses the [node columns](#node-columns), including a map for namespace
 declarations and exact text for numbers. The CLI writes Zstandard-compressed
 Parquet with DuckDB. In Python, use `nodes.write_parquet("nodes.parquet", compression="zstd")`.
 Neither requires PyArrow.
+
+For [pathways and variants](#pathways-and-variants) too, write to a new folder by
+ending the path with a slash:
+
+```sh
+mkdir shreds
+uv run krang examples/record.xml -o shreds/first/
+uv run krang examples/animals.xml -o shreds/second/
+```
+
+Each folder gets `nodes.parquet`, `pathways.parquet` and `variants.parquet`. Here
+`nodes` includes `variant_id`. Runs don't need to coordinate, so you can shred in
+parallel and read the folders together. Different runs repeat the definitions they
+share, so read those with `DISTINCT`:
+
+```sql
+SELECT path, count(*) FROM 'shreds/*/nodes.parquet'
+JOIN (SELECT DISTINCT * FROM 'shreds/*/variants.parquet') USING (variant_id)
+JOIN (SELECT DISTINCT * FROM 'shreds/*/pathways.parquet') USING (pathway_id)
+WHERE kind = 'element' GROUP BY path;
+```
+
+`document_id` is only there with `--documents` or `--sql`. Use `--sql` with your own
+record IDs if you'll combine runs.
 
 ## Current limitations
 

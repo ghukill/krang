@@ -19,7 +19,8 @@ from ._embedded import Rule
 from ._json import _numeric_value
 from ._model import _COLUMNS, Format, Node, Step
 from ._model import with_paths as _with_paths
-from ._output import staged_file
+from ._outline import outline
+from ._output import staged_file, staged_folder
 from ._shred import Input, read_stream
 
 Source = Input | PathLike[str]
@@ -34,16 +35,18 @@ def shred(
     namespaces: dict[str, str] | None = None,
     embedded: Iterable[Rule] = (),
     on_skip: Callable[[int, str], None] | None = None,
+    variant_skip_attribute: str | Iterable[str] = (),
 ) -> duckdb.DuckDBPyRelation:
     """Shred once into a DuckDB relation backed by a private in-memory database.
 
     Strings and bytes are documents. Use a Path for a file. Streams stay open.
     Select matches with documents, or supply a trusted SELECT via sql instead.
+    The database also holds the pathways and variants tables that nodes refer to.
     For an existing DuckDB connection, use register_udf directly.
     """
     db = duckdb.connect()
     try:
-        query, params = node_query(
+        query, params = document_query(
             db,
             source,
             format=format,
@@ -52,10 +55,11 @@ def shred(
             namespaces=namespaces,
             embedded=embedded,
             on_skip=on_skip,
+            variant_skip_attribute=variant_skip_attribute,
         )
         # A lazy UDF relation would reread the source and repeat callbacks on
         # every query. The returned table relation keeps its connection alive.
-        db.execute("CREATE TABLE nodes AS " + query, params)
+        _write_layers(db, query, params)
         if sql is not None and source is not None:
             db.execute("DETACH src")
         return db.table("nodes")
@@ -64,7 +68,7 @@ def shred(
         raise
 
 
-def node_query(
+def document_query(
     db: duckdb.DuckDBPyConnection,
     source: Source | None,
     *,
@@ -74,9 +78,13 @@ def node_query(
     namespaces: dict[str, str] | None,
     embedded: Iterable[Rule],
     on_skip: Callable[[int, str], None] | None,
+    variant_skip_attribute: str | Iterable[str] = (),
     binary_text: bool = False,
 ) -> tuple[str, list]:
-    """Configure the shredder and bind input values. Only sql is executable."""
+    """Configure the shredder and select its (document, fmt) inputs.
+
+    Values are bound as parameters. Only sql is executable.
+    """
     if sql is not None and documents is not None:
         raise ValueError("choose either sql or documents to define document boundaries")
     register_udf(
@@ -85,6 +93,7 @@ def node_query(
         namespaces=namespaces,
         embedded=embedded,
         on_skip=on_skip,
+        variant_skip_attribute=variant_skip_attribute,
         _binary_text=binary_text,
     )
     fmt = "auto" if format is None else format
@@ -101,36 +110,74 @@ def node_query(
         if "document" not in columns:
             raise ValueError("--sql requires a column named document")
         key = "document_id" if "document_id" in columns else "row_number() OVER ()"
-        return (
-            (
-                f"SELECT {key} AS document_id, "
-                "unnest(krang(document, ?), recursive := true) FROM krang_input"
-            ),
-            [fmt],
-        )
+        return f"SELECT {key} AS document_id, document, ? AS fmt FROM krang_input", [
+            fmt
+        ]
     if source is None:
         raise TypeError("shred requires a source or sql")
     if not isinstance(source, PathLike):
         document = source if isinstance(source, (str, bytes)) else read_stream(source)
-        return "FROM krang_rows(?, ?)", [document, fmt]
+        return "SELECT ? AS document, ? AS fmt", [document, fmt]
     # read_blob interprets even bound filenames as globs. A Path names one
     # literal file; preserve the bytes for Expat and the JSON decoder.
     return (
         (
-            "SELECT unnest(krang(coalesce((SELECT content FROM read_blob(?)), "
-            "error('input file not found')), ?), recursive := true)"
+            "SELECT coalesce((SELECT content FROM read_blob(?)), "
+            "error('input file not found')) AS document, ? AS fmt"
         ),
         [glob.escape(str(source)), fmt],
     )
 
 
+# Documents repeat each other's definitions, and an ID determines its row.
+# Sorting similar variants together compresses their attribute lists.
+_LAYERS = {
+    "nodes": (
+        "SELECT * EXCLUDE (layers), unnest(layers.nodes, recursive := true) "
+        "FROM krang_shreds"
+    ),
+    "pathways": (
+        "FROM (SELECT DISTINCT ON (pathway_id) * FROM "
+        "(SELECT unnest(layers.pathways, max_depth := 2) FROM krang_shreds)) "
+        "ORDER BY path, pathway_id"
+    ),
+    "variants": (
+        "FROM (SELECT DISTINCT ON (variant_id) * FROM "
+        "(SELECT unnest(layers.variants, max_depth := 2) FROM krang_shreds)) "
+        "ORDER BY pathway_id, attributes"
+    ),
+}
+_PARQUET = "FORMAT PARQUET, COMPRESSION ZSTD, PARQUET_VERSION V2"
+
+
+def _write_layers(
+    db: duckdb.DuckDBPyConnection, query: str, params: list, folder: Path | None = None
+) -> None:
+    """Shred each document once, into three tables or three Parquet files."""
+    db.execute(
+        "CREATE TEMP TABLE krang_shreds AS SELECT * EXCLUDE (document, fmt), "
+        f"krang_layers(document, fmt) AS layers FROM ({query})",
+        params,
+    )
+    for name, layer in _LAYERS.items():
+        if folder is None:
+            db.execute(f"CREATE TABLE {name} AS {layer}")
+        else:
+            path = str(folder / f"{name}.parquet")
+            db.execute(f"COPY ({layer}) TO ? ({_PARQUET})", [path])
+    db.execute("DROP TABLE krang_shreds")
+
+
 @contextmanager
 def destination(target: Path | None, writer: str) -> Generator[Path | None, None, None]:
-    """Close the DuckDB connection before publishing a staged file."""
-    if target is not None:
+    """Close the DuckDB connection before publishing a staged file or folder."""
+    if target is not None and writer == "parquet-folder":
+        with staged_folder(target) as staged:
+            yield staged
+    elif target is not None:
         with staged_file(target, replace=writer != "duckdb") as staged:
             yield staged
-    elif writer in ("jsonl", "tree"):
+    elif writer in ("jsonl", "tree", "pathways"):
         yield None
     else:
         # COPY needs a seekable destination for Parquet. Don't emit a partial
@@ -218,22 +265,34 @@ def export(
     path: Path | None,
     tree: Callable[[Node], str],
 ) -> None:
-    if writer == "duckdb":
-        db.execute("CREATE TABLE nodes AS " + query, params)
-    elif writer in ("jsonl", "tree"):
-        db.execute(query, params)
+    if writer in ("duckdb", "pathways", "parquet-folder"):
+        folder = path if writer == "parquet-folder" else None
+        _write_layers(db, query, params, folder)
+        if writer != "pathways":
+            return
+    # The other formats hold a single table, so they only contain nodes.
+    query = (
+        "SELECT * EXCLUDE (document, fmt), "
+        f"unnest(krang(document, fmt), recursive := true) FROM ({query})"
+    )
+    if writer in ("jsonl", "tree", "pathways"):
+        if writer == "pathways":
+            lines = outline(db)
+        else:
+            db.execute(query, params)
+            lines = _lines(db, tree if writer == "tree" else None)
         sink = (
             path.open("w", encoding="utf-8", newline="")
             if path
             else nullcontext(sys.stdout)
         )
         with sink as stream:
-            for line in _lines(db, tree if writer == "tree" else None):
+            for line in lines:
                 print(line, file=stream)
     else:
         assert path is not None
         if writer == "parquet":
-            options = "FORMAT PARQUET, COMPRESSION ZSTD, PARQUET_VERSION V2"
+            options = _PARQUET
         else:
             query = _delimited(query)
             delimiter = "," if writer == "csv" else "\t"

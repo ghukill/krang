@@ -201,7 +201,8 @@ class TestEmbedded(unittest.TestCase):
         rules = [Rule(FIELD, "csv")]
         with TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "nodes.parquet")
-            shred(data, embedded=rules).write_parquet(path)
+            nodes = shred(data, embedded=rules)
+            nodes.project("* EXCLUDE (variant_id)").write_parquet(path)
             rows = duckdb.read_parquet(path).order("node_id").to_dicts()
         self.assertEqual(rows, [n.to_dict() for n in iter_nodes(data, embedded=rules)])
 

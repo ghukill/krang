@@ -1,4 +1,4 @@
-"""Run the Krang DuckDB pipeline or open a UDF-enabled DuckDB shell."""
+"""Shred documents, explore their pathways or open a DuckDB shell."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ from typing import get_args
 import duckdb
 
 from . import Format, Node, Rule, Step
-from ._pipeline import destination, export, node_query
+from ._output import display
+from ._pipeline import destination, document_query, export
 
 _INPUTS = get_args(Format)
 _INPUT_SUFFIXES = {fmt: fmt for fmt in _INPUTS} | {"htm": "html", "yml": "yaml"}
@@ -54,17 +55,11 @@ def _skip(node_id: int, reason: str) -> None:
     print(f"krang: skipped embedding at node {node_id}: {reason}", file=sys.stderr)
 
 
-def _display(value: object) -> str:
-    # Show real multilingual text, but still escape controls and lone surrogates.
-    text = json.dumps(value, ensure_ascii=False)
-    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
-
-
 def _tree_line(node: Node) -> str:
     line = f"{'  ' * node.depth}{node.node_id} {node.kind}"
     if node.name is not None:
         if node.relationship == "member":
-            line += " " + _display(node.name)
+            line += " " + display(node.name)
         else:
             line += " " + (f"{node.prefix}:" if node.prefix else "") + node.name
     if node.relationship == "item":
@@ -73,16 +68,19 @@ def _tree_line(node: Node) -> str:
         line += f" [{node.relationship}]"
     for prefix, uri in (node.namespace_declarations or {}).items():
         key = f"xmlns:{prefix}" if prefix else "xmlns"
-        line += f" {key}={_display(uri)}"
+        line += f" {key}={display(uri)}"
     if node.value is not None:
-        line += " = " + (node.number_token or _display(node.value))
+        line += " = " + (node.number_token or display(node.value))
     return line
 
 
 def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(
         prog="krang",
-        description="Shred documents into node rows with DuckDB. Use krang shell for interactive SQL.",
+        description=(
+            "Shred documents into node rows with DuckDB. Use krang shell for interactive SQL "
+            "or krang explore DATABASE to browse the pathways in a DuckDB output."
+        ),
         epilog=(
             "Formats default to file extensions, then XML/JSON detection and JSON Lines output. "
             "DuckDB output requires a new file."
@@ -127,7 +125,11 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
     )
     outputs = parser.add_argument_group("output")
     outputs.add_argument(
-        "-o", "--output", metavar="PATH", help="file or - for stdout (default)"
+        "-o",
+        "--output",
+        metavar="PATH",
+        help="file, - for stdout (default), or FOLDER/ for nodes, pathways and variants "
+        "as Parquet",
     )
     formats = outputs.add_mutually_exclusive_group()
     formats.add_argument(
@@ -145,12 +147,28 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         const="tree",
         help=argparse.SUPPRESS,
     )
+    formats.add_argument(
+        "--pathways",
+        dest="writer",
+        action="store_const",
+        const="pathways",
+        help="show each distinct pathway and variant with counts, instead of nodes",
+    )
     formats.add_argument("--parquet", metavar="PATH", help=argparse.SUPPRESS)
-    parser.add_argument_group("processing").add_argument(
+    processing = parser.add_argument_group("processing")
+    processing.add_argument(
         "--embedded",
         type=Path,
         metavar="RULES.json",
         help="parse selected values as embedded documents",
+    )
+    processing.add_argument(
+        "--variant-skip-attribute",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="don't distinguish variants by this XML/HTML attribute; it stays in nodes "
+        "(repeatable; for DuckDB, a Parquet folder or --pathways)",
     )
     # Old scripts use -t both before and after the input path. A format name
     # following -t takes precedence; --tree remains unambiguous.
@@ -178,16 +196,32 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         args.reader = _INPUT_SUFFIXES.get(Path(args.file).suffix[1:].lower())
     elif args.reader == "auto":
         args.reader = None
+    folder = args.output.endswith(("/", os.sep))
+    if folder and args.writer in (None, "parquet"):
+        args.writer = "parquet-folder"
+    elif folder:
+        parser.error("a folder output requires Parquet")
     if args.writer is None:
         suffix = Path(args.output).suffix[1:].lower()
         args.writer = suffix if suffix in _OUTPUTS else "jsonl"
     if args.writer == "duckdb" and args.output == "-":
         parser.error("DuckDB requires --output PATH, not stdout")
+    layered = ("duckdb", "parquet-folder", "pathways")
+    if args.variant_skip_attribute and args.writer not in layered:
+        parser.error(
+            "--variant-skip-attribute requires DuckDB output, a Parquet folder or --pathways"
+        )
+    if "" in args.variant_skip_attribute:
+        parser.error("--variant-skip-attribute expects an attribute name")
     return parser, args
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv.copy()
+    if argv and argv[0] == "explore":
+        from ._explore import explore
+
+        return explore(argv[1:])
     if argv and argv[0] in ("shell", "--shell"):
         from ._shell import shell
 
@@ -218,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         with destination(target, args.writer) as path:
             database = str(path) if args.writer == "duckdb" else ":memory:"
             with duckdb.connect(database) as db:
-                query, params = node_query(
+                query, params = document_query(
                     db,
                     source,
                     sql=args.sql,
@@ -227,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
                     namespaces=args.namespaces,
                     embedded=rules,
                     on_skip=_skip if rules else None,
+                    variant_skip_attribute=args.variant_skip_attribute,
                     binary_text=args.writer in ("jsonl", "tree"),
                 )
                 export(db, query, params, args.writer, path, _tree_line)

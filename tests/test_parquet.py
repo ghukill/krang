@@ -34,7 +34,10 @@ class TestParquet(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             table = duckdb.read_parquet(path)
             self.assertEqual(table.columns, [f.name for f in fields(Node)])
-            self.assertEqual(table.fetchall(), shred(xml).fetchall())
+            self.assertEqual(
+                table.fetchall(),
+                shred(xml).project("* EXCLUDE (variant_id)").fetchall(),
+            )
             self.assertEqual(
                 duckdb.execute(
                     "SELECT DISTINCT compression FROM parquet_metadata(?)", [path]
@@ -102,3 +105,54 @@ class TestParquet(unittest.TestCase):
                 self.assertFalse(result.stdout)
                 self.assertIn(b"krang:", result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
+
+
+class TestParquetFolder(unittest.TestCase):
+    def test_folders_from_separate_runs_read_as_one(self):
+        with TemporaryDirectory() as tmp:
+            for i in (1, 2):
+                result = cli(
+                    "--sql",
+                    f"SELECT 'd{i}' AS document_id, '<a><b id=\"{i}\" t=\"x\">{i}</b></a>' AS document",
+                    "--variant-skip-attribute",
+                    "id",
+                    "-o",
+                    f"{tmp}/run{i}/",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(result.stdout)
+            self.assertEqual(
+                sorted(path.name for path in Path(tmp, "run1").iterdir()),
+                ["nodes.parquet", "pathways.parquet", "variants.parquet"],
+            )
+            read = {
+                name: f"(SELECT DISTINCT * FROM '{tmp}/*/{name}.parquet')"
+                for name in ("nodes", "pathways", "variants")
+            }
+            self.assertEqual(
+                duckdb.execute(
+                    f"""
+                    SELECT document_id, path, value, [a.name FOR a IN attributes]
+                    FROM {read["nodes"]} JOIN {read["variants"]} USING (variant_id)
+                    JOIN {read["pathways"]} USING (pathway_id)
+                    WHERE kind = 'text' ORDER BY ALL
+                    """
+                ).fetchall(),
+                [("d1", "a/b", "1", ["t"]), ("d2", "a/b", "2", ["t"])],
+            )
+
+    def test_a_folder_is_new_and_complete(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "out"
+            result = cli("-t", "parquet", "-o", f"{folder}/", data=b"<a></b>")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            folder.mkdir()
+            result = cli("-o", f"{folder}/", data=b"<a/>")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            before = (folder / "nodes.parquet").read_bytes()
+            result = cli("-o", f"{folder}/", data=b"<b/>")
+            self.assertIn(b"Refusing to overwrite", result.stderr)
+            self.assertEqual((folder / "nodes.parquet").read_bytes(), before)
+            result = cli("-t", "csv", "-o", f"{tmp}/csv/", data=b"<a/>")
+            self.assertIn(b"requires Parquet", result.stderr)
