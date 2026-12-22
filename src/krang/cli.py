@@ -166,9 +166,14 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         "--variant-skip-attribute",
         action="append",
         default=[],
-        metavar="NAME",
-        help="don't distinguish variants by this XML/HTML attribute; it stays in nodes "
+        metavar="NAME[,NAME...]",
+        help="don't distinguish variants by these XML/HTML attributes; they stay in nodes "
         "(repeatable; for DuckDB, a Parquet folder or --pathways)",
+    )
+    processing.add_argument(
+        "--variant-skip-delimiter",
+        metavar="DELIMITER",
+        help="separates names in --variant-skip-attribute (default: comma)",
     )
     # Old scripts use -t both before and after the input path. A format name
     # following -t takes precedence; --tree remains unambiguous.
@@ -211,6 +216,16 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         parser.error(
             "--variant-skip-attribute requires DuckDB output, a Parquet folder or --pathways"
         )
+    if args.variant_skip_delimiter is not None and not args.variant_skip_attribute:
+        parser.error("--variant-skip-delimiter requires --variant-skip-attribute")
+    if args.variant_skip_delimiter == "":
+        parser.error("--variant-skip-delimiter expects a nonempty delimiter")
+    # HTML attribute names can contain commas, but never whitespace
+    args.variant_skip_attribute = [
+        name.strip()
+        for names in args.variant_skip_attribute
+        for name in names.split(args.variant_skip_delimiter or ",")
+    ]
     if "" in args.variant_skip_attribute:
         parser.error("--variant-skip-attribute expects an attribute name")
     return parser, args

@@ -275,6 +275,41 @@ class TestOutline(unittest.TestCase):
             ["       1  a", '       2    b @type="food"', ""],
         )
 
+    def test_skip_several_attributes(self):
+        flag = "--variant-skip-attribute"
+        for args in (
+            (flag, "id,type"),
+            (flag, "id, type"),
+            (flag, "id", flag, "type"),
+            (flag, "id;type", "--variant-skip-delimiter", ";"),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(
+                    self.outline(*args)[1:4], ["       1  a", "       2    b", ""]
+                )
+        # an HTML attribute name can contain the default delimiter
+        self.assertEqual(
+            self.outline(
+                *("-f", "html", flag, "a,b", "--variant-skip-delimiter", ";"),
+                data='<p a,b="1" a="2">',
+            )[4],
+            '       1      p @a="2"',
+        )
+
+    def test_invalid_skips(self):
+        flag = "--variant-skip-attribute"
+        for args, message in (
+            ((flag, ""), b"expects an attribute name"),
+            ((flag, "id,,type"), b"expects an attribute name"),
+            ((flag, "id,"), b"expects an attribute name"),
+            ((flag, "id", "--variant-skip-delimiter", ""), b"nonempty delimiter"),
+            (("--variant-skip-delimiter", ";"), b"requires --variant-skip-attribute"),
+        ):
+            with self.subTest(args=args):
+                result = cli("--pathways", *args, data=EXAMPLE.encode())
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
     def test_repeats_count_documents_once(self):
         self.assertEqual(
             self.outline("--documents", "$[*]", data='[{"x":1,"y":[2,"a"]},{"x":3}]'),

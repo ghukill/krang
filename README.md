@@ -319,8 +319,9 @@ krang /tmp/foods.xml -o /tmp/foods.csv
 krang /tmp/foods.xml -o /tmp/foods.duckdb
 krang /tmp/foods.xml -o /tmp/foods/
 
-# exclude an attribute from variants; it is still stored in nodes
-krang /tmp/foods.xml --variant-skip-attribute type -o /tmp/foods-skip-type.duckdb
+# exclude attributes from variants; they are still stored in nodes
+# separate names with commas, or set another separator with --variant-skip-delimiter
+krang /tmp/foods.xml --variant-skip-attribute id,type -o /tmp/foods-skip.duckdb
 ```
 
 ```sh
