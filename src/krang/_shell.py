@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 
-from ._duckdb import _MACROS, register_udf
+from ._duckdb import macros, register_udf
 
 
 def shell(argv: list[str]) -> int:
@@ -15,7 +15,7 @@ def shell(argv: list[str]) -> int:
         register_udf(db)
         # The remote CLI has its own session. Publish both macros in the
         # shared in-memory catalog as well as the registering session.
-        for macro in _MACROS:
+        for macro in macros():
             db.execute("CREATE MACRO main." + macro)
         db.execute("LOAD quack")
         # Only listen on loopback. The server lives for the duration of the CLI.

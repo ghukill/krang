@@ -696,13 +696,14 @@ record IDs if you'll combine runs.
 
 - Both `shred()` and the CLI read files with DuckDB `read_blob`. Streams,
   including stdin, are buffered into a single parameter.
-  The Python UDF builds a complete list **per input value**, including all
-  matches for `--documents`. XPath uses an in-memory projection of the
+  The Python UDF returns all the nodes of an **input value** at once, including
+  all matches for `--documents`. XPath uses an in-memory projection of the
   parsed tree; JSONPath runs on the decoded JSON, not DuckDB's normalized
   JSON values. For large collections prefer row-oriented `--sql` inputs.
   This is not bounded-memory streaming of one huge file.
-- DuckDB expands the lists and writes database tables or uses COPY for
-  Parquet, CSV and TSV. JSON Lines and tree output render fetched batches
+- The UDF hands DuckDB one JSON text per input value, which is about three times
+  faster than returning structs. DuckDB unpacks it, then writes database tables or
+  uses COPY for Parquet, CSV and TSV. JSON Lines and tree output render fetched batches
   in Python to preserve number tokens, booleans and escaped surrogates.
 - Expat parses XML incrementally inside the UDF. Text, including indentation
   and tails, is coalesced between markup boundaries, not stripped. DTDs are

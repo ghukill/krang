@@ -1,3 +1,4 @@
+import json
 import unittest
 
 import duckdb
@@ -18,6 +19,19 @@ class TestUDF(unittest.TestCase):
         ):
             result = self.db.execute("SELECT krang(?, 'xml')", [xml]).fetchall()
             self.assertEqual(result, [([n.to_dict() for n in iter_nodes(xml)],)])
+
+    def test_awkward_text_survives_the_trip_to_duckdb(self):
+        text = '\0 "quoted" \\ \n 猫 😀'
+        document = json.dumps({text: text, "": "", "n": 1.50}) + " "
+        rows = self.db.execute(
+            "SELECT name, value, number_token FROM krang_rows(?, 'json') WHERE depth = 2",
+            [document.replace("1.5", "1.50")],
+        ).fetchall()
+        self.assertEqual(
+            rows, [(text, text, None), ("", "", None), ("n", "1.50", "1.50")]
+        )
+        with self.assertRaisesRegex(duckdb.Error, "surrogate"):
+            self.db.execute("SELECT krang(?, 'json')", ['"\\ud800"'])
 
     def test_unnest_keeps_source_keys_and_exact_tokens(self):
         rows = self.db.execute("""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable
 from typing import cast
 
@@ -13,50 +14,99 @@ from ._output import text_value
 from ._shred import _shreds
 from ._variants import Definitions, skip_names
 
-_NODE_SCHEMA = """
-    node_id BIGINT, parent_id BIGINT, relationship VARCHAR, position BIGINT,
-    depth INTEGER, kind VARCHAR, name {text}, value {text}, number_token VARCHAR,
-    namespace VARCHAR, prefix VARCHAR, namespace_declarations MAP(VARCHAR, VARCHAR)
-"""
-# Converting nested Python objects to DuckDB structs is slow, so the UDF returns
-# definitions as JSON text. The one-item list evaluates the UDF only once.
-_LAYERS_MACRO = """krang_layers(doc, fmt) AS list_transform(
-    [_krang_layers(doc, fmt)],
-    lambda shred: {
-        'nodes': shred.nodes,
-        'pathways': from_json(shred.pathways, '[{
-            "pathway_id": "UBIGINT", "path": "VARCHAR",
-            "steps": [{"relationship": "VARCHAR", "kind": "VARCHAR",
-                       "name": "VARCHAR", "namespace": "VARCHAR"}]
-        }]'),
-        'variants': from_json(shred.variants, '[{
-            "variant_id": "UBIGINT", "pathway_id": "UBIGINT",
-            "attributes": [{"step": "INTEGER", "name": "VARCHAR",
-                            "namespace": "VARCHAR", "value": "VARCHAR"}]
-        }]')
+_NODE = {
+    "node_id": "BIGINT",
+    "parent_id": "BIGINT",
+    "relationship": "VARCHAR",
+    "position": "BIGINT",
+    "depth": "INTEGER",
+    "kind": "VARCHAR",
+    "name": "VARCHAR",
+    "value": "VARCHAR",
+    "number_token": "VARCHAR",
+    "namespace": "VARCHAR",
+    "prefix": "VARCHAR",
+    "namespace_declarations": "MAP(VARCHAR, VARCHAR)",
+}
+_SELECTED = {"document_id": "BIGINT"} | _NODE
+_PATHWAY = {
+    "pathway_id": "UBIGINT",
+    "path": "VARCHAR",
+    "steps": [
+        dict.fromkeys(("relationship", "kind", "name", "namespace"), "VARCHAR"),
+    ],
+}
+_VARIANT = {
+    "variant_id": "UBIGINT",
+    "pathway_id": "UBIGINT",
+    "attributes": [
+        {
+            "step": "INTEGER",
+            "name": "VARCHAR",
+            "namespace": "VARCHAR",
+            "value": "VARCHAR",
+        }
+    ],
+}
+# Not escaped, so DuckDB rejects a lone surrogate instead of storing an escape.
+_json = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False).encode
+
+
+def macros(*, documents: bool = False, binary: bool = False) -> tuple[str, ...]:
+    """Define the public SQL functions on top of the registered UDFs.
+
+    Converting many Python objects to DuckDB structs is slow. The UDFs return
+    one JSON text per document instead, and DuckDB unpacks it.
+    """
+
+    def unpack(call: str, shape: list | dict) -> str:
+        # Unlike from_json, strict raises on a mismatch rather than storing NULL.
+        return f"from_json_strict({call}, '{json.dumps(shape)}')"
+
+    default = _SELECTED if documents else _NODE
+    nodes = "_krang(doc, fmt)"
+    selected = "_krang_select(doc, fmt, documents, namespaces)"
+    if not binary:
+        nodes = unpack(nodes, [default])
+        selected = unpack(selected, [_SELECTED])
+    layers = {
+        "nodes": [default | {"variant_id": "UBIGINT"}],
+        "pathways": [_PATHWAY],
+        "variants": [_VARIANT],
     }
-)[1]"""
-# Each Python UDF has a fixed return type. Dispatch by arity so only calls
-# selecting documents add document_id. The selector is required on overload 2.
-_MACROS = (
-    """krang(doc, fmt) AS _krang(doc, fmt),
-    (doc, fmt, documents, namespaces := map()) AS
-        _krang_select(doc, fmt, documents, namespaces)""",
-    """krang_rows(doc, fmt) AS TABLE (
-        SELECT unnest(krang(doc, fmt), recursive := true)
-    ), (doc, fmt, documents, namespaces := map()) AS TABLE (
-        SELECT unnest(krang(doc, fmt, documents, namespaces), recursive := true)
-    )""",
-    _LAYERS_MACRO,
-)
+    # Each function has a fixed return type. Dispatch by arity so only calls
+    # selecting documents add document_id. The selector is required on overload 2.
+    return (
+        f"""krang(doc, fmt) AS {nodes},
+        (doc, fmt, documents, namespaces := map()) AS {selected}""",
+        """krang_rows(doc, fmt) AS TABLE (
+            SELECT unnest(krang(doc, fmt), recursive := true)
+        ), (doc, fmt, documents, namespaces := map()) AS TABLE (
+            SELECT unnest(krang(doc, fmt, documents, namespaces), recursive := true)
+        )""",
+        f"krang_layers(doc, fmt) AS {unpack('_krang_layers(doc, fmt)', layers)}",
+    )
 
 
 def _row(node: Node) -> dict:
     row = node.to_dict()
     row["value"] = text_value(node)
-    if ns := node.namespace_declarations:
-        row["namespace_declarations"] = {"key": list(ns), "value": list(ns.values())}
     return row
+
+
+def _binary_rows(rows: list[dict]) -> list[dict]:
+    # JSON and tree display can escape lone surrogates that DuckDB VARCHAR
+    # rejects. Keep those fields as bytes in transit, in structs.
+    for row in rows:
+        for key in ("name", "value"):
+            if row[key] is not None:
+                row[key] = row[key].encode("utf-8", "surrogatepass")
+        if ns := row["namespace_declarations"]:
+            row["namespace_declarations"] = {
+                "key": list(ns),
+                "value": list(ns.values()),
+            }
+    return rows
 
 
 def register_udf(
@@ -104,12 +154,6 @@ def register_udf(
                 nodes = list(nodes)
             for node in nodes:
                 row = _row(node)
-                if _binary_text:
-                    # JSON and tree display can escape lone surrogates that
-                    # DuckDB VARCHAR rejects. Keep those fields as bytes in transit.
-                    for key in ("name", "value"):
-                        if row[key] is not None:
-                            row[key] = row[key].encode("utf-8", "surrogatepass")
                 if selector is not None:
                     row["document_id"] = i
                 rows.append(row)
@@ -122,50 +166,46 @@ def register_udf(
             raise ShredError(f"no documents matched {selector!r}")
         return rows
 
-    # Leave the first argument untyped (ANY) to accept BLOB, VARCHAR and JSON.
-    def default_rows(document, fmt: str) -> list[dict]:
-        return shred_rows(document, fmt, documents, bindings)
+    encode = _binary_rows if _binary_text else _json
 
-    def selected_rows(
+    # Leave the first argument untyped (ANY) to accept BLOB, VARCHAR and JSON.
+    def default_nodes(document, fmt: str) -> str | list[dict]:
+        return encode(shred_rows(document, fmt, documents, bindings))
+
+    def selected_nodes(
         document, fmt: str, selector: str, overrides: dict[str, str]
-    ) -> list[dict]:
+    ) -> str | list[dict]:
         if not selector.strip():
             raise ValueError("empty documents selector")
         if any(not prefix or not uri for prefix, uri in overrides.items()):
             raise ValueError("namespace bindings require a nonempty prefix and URI")
-        return shred_rows(document, fmt, selector, bindings | overrides)
+        return encode(shred_rows(document, fmt, selector, bindings | overrides))
 
-    def layers(document, fmt: str) -> dict:
+    def layers(document, fmt: str) -> str:
         found = Definitions(skip)
-        return {
-            "nodes": shred_rows(document, fmt, documents, bindings, found),
-            "pathways": found.pathways_json(),
-            "variants": found.variants_json(),
-        }
+        nodes = _json(shred_rows(document, fmt, documents, bindings, found))
+        return (
+            f'{{"nodes":{nodes},"pathways":{found.pathways_json()},'
+            f'"variants":{found.variants_json()}}}'
+        )
 
-    schema = _NODE_SCHEMA.format(text="BLOB" if _binary_text else "VARCHAR")
-    selected_schema = "document_id BIGINT, " + schema
-    default_schema = selected_schema if documents is not None else schema
-    connection.create_function(
-        "_krang",
-        default_rows,
-        return_type=f"STRUCT({default_schema})[]",
-        side_effects=on_skip is not None,
-    )
-    connection.create_function(
-        "_krang_select",
-        selected_rows,
-        return_type=f"STRUCT({selected_schema})[]",
-        side_effects=on_skip is not None,
-    )
-    connection.create_function(
-        "_krang_layers",
-        layers,
-        return_type=(
-            f"STRUCT(nodes STRUCT({default_schema}, variant_id UBIGINT)[], "
-            "pathways VARCHAR, variants VARCHAR)"
+    def nodes_type(columns: dict[str, str]) -> str:
+        if not _binary_text:
+            return "VARCHAR"
+        columns = columns | {"name": "BLOB", "value": "BLOB"}
+        return f"STRUCT({', '.join(map(' '.join, columns.items()))})[]"
+
+    for name, function, return_type in (
+        (
+            "_krang",
+            default_nodes,
+            nodes_type(_NODE if documents is None else _SELECTED),
         ),
-        side_effects=on_skip is not None,
-    )
-    for macro in _MACROS:
+        ("_krang_select", selected_nodes, nodes_type(_SELECTED)),
+        ("_krang_layers", layers, "VARCHAR"),
+    ):
+        connection.create_function(
+            name, function, return_type=return_type, side_effects=on_skip is not None
+        )
+    for macro in macros(documents=documents is not None, binary=_binary_text):
         connection.execute("CREATE TEMP MACRO " + macro)
