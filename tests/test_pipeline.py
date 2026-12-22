@@ -46,6 +46,21 @@ class TestSQL(unittest.TestCase):
                 ],
             )
 
+    def test_per_call_selection_overrides_defaults_without_mutating_them(self):
+        with duckdb.connect() as db:
+            register_udf(db, documents="//x:a", namespaces={"x": "urn:a", "f": "urn:f"})
+            xml = '<f xmlns="urn:f"><a xmlns="urn:a"/><b xmlns="urn:b"/></f>'
+            rows = db.execute(
+                """
+                SELECT krang(?, 'xml', documents := '/f:f/x:b',
+                             namespaces := map {'x': 'urn:b'})[2].name,
+                       krang(?, 'xml', documents := '/f:f/x:a')[2].name,
+                       krang(?, 'xml')[2].name
+                """,
+                [xml, xml, xml],
+            ).fetchall()
+            self.assertEqual(rows, [("b", "a", "a")])
+
     def test_jsonpath_preserves_occurrences_and_resets_embedding_rules(self):
         rule = Rule(
             (
@@ -55,11 +70,12 @@ class TestSQL(unittest.TestCase):
             "json",
         )
         with duckdb.connect() as db:
-            register_udf(db, documents="$.r[*]", embedded=[rule])
+            register_udf(db, embedded=[rule])
             data = '{"r":[{"n":-0,"n":2.000,"raw":"1"}],"r":[{"raw":"false"},null]}'
             rows = db.execute(
                 """
-                SELECT document_id, node_id, kind, value FROM krang_rows(?, 'auto')
+                SELECT document_id, node_id, kind, value
+                FROM krang_rows(?, 'auto', documents := '$.r[*]')
                 WHERE kind IN ('number','boolean','null') ORDER BY document_id, node_id
             """,
                 [data],
@@ -77,11 +93,12 @@ class TestSQL(unittest.TestCase):
 
     def test_xpath_html_matches_html5_tree_without_reparsing_fragment(self):
         with duckdb.connect() as db:
-            register_udf(db, documents='//main/p[@class="hit"]')
+            register_udf(db)
             data = "<main><p class=hit>first<br>line<p>skip<p class=hit>last"
             rows = db.execute(
                 """
-                SELECT document_id, name, value FROM krang_rows(?, 'html')
+                SELECT document_id, name, value
+                FROM krang_rows(?, 'html', documents := '//main/p[@class="hit"]')
                 WHERE kind IN ('element', 'text') ORDER BY document_id, node_id
             """,
                 [data],

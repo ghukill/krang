@@ -166,9 +166,44 @@ with duckdb.connect() as db:
 node structs per input row, with the same [node columns](#node-columns) as `shred()`.
 Use `'auto'` for XML/JSON detection. SQL NULL inputs return SQL NULL; a JSON
 `null` document produces a document node and a null node. A parse error fails
-the query. To configure selection in Python pass `documents=` and optionally
-`namespaces=` to `register_udf`. Match IDs are local to the input row, so keep
-the source key too. `embedded=` and `on_skip=` work as for `shred`.
+the query. `krang_rows(document, format)` expands the list into rows.
+
+#### Select documents in SQL
+
+Both `krang()` and `krang_rows()` accept `documents :=` for the same
+[XPath or JSONPath selection](#choosing-documents) as `--documents`.
+For example, split an OAI-PMH response into records directly in `krang shell`:
+
+```sql
+create temp table nodes as
+select n.*
+from read_blob('oai.xml') as d,
+     krang_rows(
+         d.content, 'xml',
+         documents := '/o:OAI-PMH/o:ListRecords/o:record',
+         namespaces := map {'o': 'http://www.openarchives.org/OAI/2.0/'}
+     ) as n;
+```
+
+No XML extension is needed. Each match starts at `node_id = 0` and gets a
+one-based `document_id` **within the input row**. For multiple files or rows,
+keep the source key alongside `document_id` and `node_id`.
+
+```sql
+select document_id, value
+from krang_rows('[1,-0,2.000]', 'json', documents := '$[*]')
+where kind = 'number'
+order by document_id;
+
+-- The scalar form returns a single list containing all matches.
+select krang('<main><p>One<p>Two', 'html', documents := '//main/p');
+```
+
+Two-argument calls use the defaults from `register_udf(db)` (one document,
+no `document_id` column unless configured with `documents=`). A SQL selector
+replaces the registered selector for that call. The optional `namespaces :=`
+map requires a selector and overrides individual registered prefix bindings.
+`embedded=` and `on_skip=` still apply to each match.
 
 #### Insert nodes from a table
 
@@ -209,22 +244,8 @@ SELECT record_id, unnest(krang(metadata, 'xml'), recursive := true)
 FROM 'records.parquet';
 ```
 
-DuckDB readers can also supply preselected fragments. For example, with the
-optional Webbed community extension installed:
-
-```sql
-LOAD webbed;
-WITH records AS (
-    SELECT unnest(xml_extract_elements(
-        xml, '/o:OAI-PMH/o:ListRecords/o:record',
-        MAP {'o': 'http://www.openarchives.org/OAI/2.0/'}
-    )) AS payload
-    FROM read_xml_objects('oai.xml')
-)
-SELECT row_number() OVER () AS document_id,
-       unnest(krang(payload, 'xml'), recursive := true)
-FROM records;
-```
+You can also [select documents in SQL](#select-documents-in-sql) without
+restarting the shell or changing the UDF registration.
 
 ## How it works
 
@@ -248,7 +269,9 @@ uv run krang examples/record.xml | duckdb -list -f examples/title.sql
 
 ## Choosing documents
 
-By default, one input is one document. Use `--documents` for multiple matches:
+By default, one input is one document. Use `--documents` on the CLI,
+`documents=` in Python, or [`documents :=` in SQL](#select-documents-in-sql)
+for multiple matches:
 
 ```sh
 uv run krang examples/animals.xml --documents '/foo/bar' -o bars.duckdb

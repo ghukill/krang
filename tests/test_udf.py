@@ -79,6 +79,89 @@ class TestUDF(unittest.TestCase):
             ],
         )
 
+    def test_selection_from_blob_rebases_matches_and_preserves_inherited_bindings(self):
+        xml = (
+            '<feed xmlns="urn:feed" xmlns:x="urn:other"><items>'
+            "<item>one<b/>two</item>tail<item/><x:item/></items></feed>"
+        ).encode("utf-16")
+        rows = self.db.execute(
+            """
+            SELECT document_id, node_id, parent_id, name, value, namespace_declarations
+            FROM krang_rows(?, 'auto', documents := '/f:feed/f:items/f:item',
+                            namespaces := map {'f': 'urn:feed'})
+            ORDER BY document_id, node_id
+            """,
+            [xml],
+        ).fetchall()
+        ns = {"": "urn:feed", "x": "urn:other"}
+        self.assertEqual(
+            rows,
+            [
+                (1, 0, None, None, None, None),
+                (1, 1, 0, "item", None, ns),
+                (1, 2, 1, None, "one", None),
+                (1, 3, 1, "b", None, None),
+                (1, 4, 1, None, "two", None),
+                (2, 0, None, None, None, None),
+                (2, 1, 0, "item", None, ns),
+            ],
+        )
+        self.db.execute("FROM krang_rows(?, 'xml')", [xml])
+        self.assertNotIn("document_id", [col[0] for col in self.db.description])
+
+    def test_scalar_and_table_selection_per_input(self):
+        self.db.execute("""
+            CREATE TABLE docs AS FROM (VALUES
+                (1, '{"x":-0,"x":2.000}', '$.x'),
+                (2, '[null]', '$[*]'),
+                (3, NULL, '$[*]')
+            ) d(id, payload, selector)
+        """)
+        for query in (
+            "SELECT id, unnest(krang(payload, 'json', documents := selector), recursive := true) FROM docs",
+            "SELECT id, n.* FROM docs, krang_rows(payload, 'json', documents := selector) n",
+        ):
+            with self.subTest(query=query):
+                rows = self.db.execute(f"""
+                    SELECT id, document_id, kind, number_token FROM ({query})
+                    WHERE node_id = 1 ORDER BY id, document_id
+                """).fetchall()
+                self.assertEqual(
+                    rows,
+                    [
+                        (1, 1, "number", "-0"),
+                        (1, 2, "number", "2.000"),
+                        (2, 1, "null", None),
+                    ],
+                )
+
+    def test_selection_errors_and_nulls(self):
+        for statement, reason in [
+            ("krang('[]', 'json', documents := ' ')", "empty"),
+            ("krang('[]', 'json', documents := '$[*]')", "no documents"),
+            ("krang('<a/>', 'xml', documents := '//[')", "XPath"),
+            (
+                "krang('<a/>', 'xml', documents := '/a', namespaces := map {'p': ''})",
+                "namespace",
+            ),
+        ]:
+            with (
+                self.subTest(statement=statement),
+                self.assertRaisesRegex(duckdb.Error, reason),
+            ):
+                self.db.execute("SELECT " + statement).fetchall()
+        self.assertEqual(
+            self.db.execute("""
+            SELECT krang(NULL, 'json', documents := '$'),
+                   krang('[]', 'json', documents := NULL)
+        """).fetchall(),
+            [(None, None)],
+        )
+        with self.assertRaises(duckdb.BinderException):
+            self.db.execute(
+                "FROM krang_rows('<a/>', 'xml', namespaces := map {'x': 'urn:x'})"
+            )
+
     def test_sql_null_is_not_json_null(self):
         rows = self.db.execute("""
             SELECT krang(NULL, 'json'), krang('true', NULL), krang('null', 'json')[2].kind
