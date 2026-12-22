@@ -1,9 +1,9 @@
 """Shred a structured document into addressable occurrences."""
 
-from ._duckdb import register_udf
-from ._embedded import Rule
-from ._model import Format, Node, ShredError, Step
-from ._pipeline import shred, with_paths
+from .embedded import Rule
+from .model import Format, Node, ShredError, Step
+from .pipeline import shred, with_paths
+from .udf import register_udf
 
 __all__ = [
     "Format",

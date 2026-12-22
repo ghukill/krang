@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from xml.parsers import expat
 
-from ._model import Builder, Node, ShredError
+from .model import Builder, Node, ShredError
 
 # Not a legal XML character, even inside a namespace URI.
 _SEP = "\x1f"

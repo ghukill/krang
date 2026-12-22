@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 import duckdb
 
-from ._output import display
+from .output import display
 
 _VALUE_LENGTH = 60
 _NOISIEST = 10

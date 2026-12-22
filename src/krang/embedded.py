@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Literal, get_args
 from urllib.parse import unquote_to_bytes
 
-from ._model import Format, Kind, Relationship, ShredError, Step
+from .model import Format, Kind, Relationship, ShredError, Step
 
 Handler = Literal["base64", "url"] | tuple[Literal["zip", "tar"], str]
 _LIMIT = 2 * 1024 * 1024

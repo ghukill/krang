@@ -11,8 +11,8 @@ from unittest.mock import patch
 import duckdb
 
 from krang import register_udf
-from krang._explore import Explorer, ExplorerServer
 from krang.cli import main
+from krang.explore import Explorer, ExplorerServer
 
 SEARCH = {"source": "x", "attributes": [], "search": [], "sort": "docs", "offset": 0}
 RECORD = """<r><f t="1"><s id="{0}a" c="k">it''s {0}</s> <s id="{0}b" c="k"><b>in</b></s></f>
@@ -178,7 +178,7 @@ class TestExplore(unittest.TestCase):
     def test_launcher_and_invalid_inputs(self):
         with (
             redirect_stderr(io.StringIO()) as err,
-            patch("krang._explore.webbrowser.open") as launch,
+            patch("krang.explore.webbrowser.open") as launch,
             patch.object(
                 ExplorerServer, "serve_forever", side_effect=KeyboardInterrupt
             ),

@@ -14,7 +14,7 @@ from hashlib import blake2b
 from json import JSONEncoder
 from typing import cast
 
-from ._model import Node, Step
+from .model import Node, Step
 
 # Escaped ASCII, no whitespace. Changing the text changes every stored ID.
 _json = JSONEncoder(separators=(",", ":")).encode

@@ -13,8 +13,8 @@ from typing import get_args
 import duckdb
 
 from . import Format, Node, Rule, Step
-from ._output import display
-from ._pipeline import destination, document_query, export
+from .output import display
+from .pipeline import destination, document_query, export
 
 _INPUTS = get_args(Format)
 _INPUT_SUFFIXES = {fmt: fmt for fmt in _INPUTS} | {"htm": "html", "yml": "yaml"}
@@ -219,11 +219,11 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv.copy()
     if argv and argv[0] == "explore":
-        from ._explore import explore
+        from .explore import explore
 
         return explore(argv[1:])
     if argv and argv[0] in ("shell", "--shell"):
-        from ._shell import shell
+        from .shell import shell
 
         try:
             return shell(argv[1:])

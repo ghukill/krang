@@ -4,7 +4,7 @@ import csv
 import io
 from collections.abc import Iterator
 
-from ._model import Builder, Node, ShredError
+from .model import Builder, Node, ShredError
 
 
 def parse_csv(text: str) -> Iterator[Node]:

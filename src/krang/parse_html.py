@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from xml.dom import XMLNS_NAMESPACE
 
-from ._model import Builder, Node, ShredError
+from .model import Builder, Node, ShredError
 
 
 def parse_html(text: str) -> Iterator[Node]:

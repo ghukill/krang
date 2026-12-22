@@ -4,7 +4,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from xml.etree import ElementTree as ET
 
-from ._model import Node, ShredError
+from .model import Node, ShredError
 
 
 def _tag(node: Node, html: bool) -> str:

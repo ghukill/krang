@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 
-from ._duckdb import macros, register_udf
+from .udf import macros, register_udf
 
 
 def shell(argv: list[str]) -> int:

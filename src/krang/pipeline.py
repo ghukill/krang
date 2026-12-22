@@ -14,14 +14,14 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 
-from ._duckdb import register_udf
-from ._embedded import Rule
-from ._json import _numeric_value
-from ._model import _COLUMNS, Format, Node, Step
-from ._model import with_paths as _with_paths
-from ._outline import outline
-from ._output import staged_file, staged_folder
-from ._shred import Input, read_stream
+from .embedded import Rule
+from .model import _COLUMNS, Format, Node, Step
+from .model import with_paths as _with_paths
+from .outline import outline
+from .output import staged_file, staged_folder
+from .parse import Input, read_stream
+from .parse_json import _numeric_value
+from .udf import register_udf
 
 Source = Input | PathLike[str]
 

@@ -5,7 +5,7 @@ from importlib.util import find_spec
 from unittest.mock import patch
 
 from krang import Format, ShredError
-from krang._shred import iter_nodes
+from krang.parse import iter_nodes
 from tests.test_cli import cli
 
 

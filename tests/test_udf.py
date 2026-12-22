@@ -4,7 +4,7 @@ import unittest
 import duckdb
 
 from krang import register_udf
-from krang._shred import iter_nodes
+from krang.parse import iter_nodes
 
 
 class TestUDF(unittest.TestCase):

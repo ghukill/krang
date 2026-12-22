@@ -5,15 +5,15 @@ from dataclasses import replace
 from itertools import chain
 from typing import Protocol, cast, get_args
 
-from ._csv import parse_csv, parse_tsv
-from ._documents import select_elements
-from ._embedded import Rule, decode, index_rules
-from ._html import parse_html
-from ._json import parse_json, select_json
-from ._model import Format, Node, ShredError, Step, with_paths
-from ._toml import parse_toml
-from ._xml import parse_xml
-from ._yaml import parse_yaml
+from .documents import select_elements
+from .embedded import Rule, decode, index_rules
+from .model import Format, Node, ShredError, Step, with_paths
+from .parse_csv import parse_csv, parse_tsv
+from .parse_html import parse_html
+from .parse_json import parse_json, select_json
+from .parse_toml import parse_toml
+from .parse_xml import parse_xml
+from .parse_yaml import parse_yaml
 
 
 class _Reader(Protocol):

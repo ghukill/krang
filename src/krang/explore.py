@@ -150,7 +150,7 @@ class Explorer:
         for source, attribute, n in db.execute(_NAMES).fetchall():
             self.sources[source]["attributes"].append([attribute, n])
         self.grouped: tuple | None = None
-        template = files("krang").joinpath("_explore.html").read_text(encoding="utf-8")
+        template = files("krang").joinpath("explore.html").read_text(encoding="utf-8")
         index = {
             "database": name,
             "sources": self.sources,

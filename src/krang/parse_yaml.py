@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-from ._model import Builder, Node, Relationship, ShredError
+from .model import Builder, Node, Relationship, ShredError
 
 
 def parse_yaml(text: str) -> Iterator[Node]:

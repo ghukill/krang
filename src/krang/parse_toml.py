@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from typing import Any
 
-from ._model import Builder, Kind, Node, Relationship, ShredError
+from .model import Builder, Kind, Node, Relationship, ShredError
 
 
 def parse_toml(text: str) -> Iterator[Node]:

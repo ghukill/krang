@@ -6,7 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from krang import ShredError, Step, shred, with_paths
-from krang._shred import iter_nodes
+from krang.parse import iter_nodes
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 

@@ -12,7 +12,7 @@ from unittest.mock import patch
 import duckdb
 
 from krang import Rule, ShredError, Step, shred, with_paths
-from krang._shred import iter_nodes
+from krang.parse import iter_nodes
 from tests.test_cli import cli
 
 FIELD = (Step("child", "object", None, None), Step("member", "string", "data", None))
@@ -134,7 +134,7 @@ class TestEmbedded(unittest.TestCase):
                         self.assertIs(rows[-1].value, True)
 
     def test_empty_corrupt_and_oversized_payloads(self):
-        with patch("krang._embedded._LIMIT", 8):
+        with patch("krang.embedded._LIMIT", 8):
             for value in ("", "???", encoded(b"<too-large/>")):
                 data = json.dumps({"data": value})
                 self.assertEqual(

@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterator
 from decimal import Decimal, InvalidOperation
 
-from ._model import Builder, Node, Relationship, ShredError
+from .model import Builder, Node, Relationship, ShredError
 
 
 class _Object(list):

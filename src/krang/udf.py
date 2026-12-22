@@ -8,11 +8,11 @@ from typing import cast
 
 import duckdb
 
-from ._embedded import Rule, index_rules
-from ._model import Format, Node, ShredError
-from ._output import text_value
-from ._shred import _shreds
-from ._variants import Definitions, skip_names
+from .embedded import Rule, index_rules
+from .model import Format, Node, ShredError
+from .output import text_value
+from .parse import _shreds
+from .variants import Definitions, skip_names
 
 _NODE = {
     "node_id": "BIGINT",
