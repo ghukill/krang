@@ -15,6 +15,7 @@ import duckdb
 from . import Format, Node, Rule, Step
 from .output import display
 from .pipeline import destination, document_query, export
+from .store import Tables, append_nodes, enrich
 
 _INPUTS = get_args(Format)
 _INPUT_SUFFIXES = {fmt: fmt for fmt in _INPUTS} | {"htm": "html", "yml": "yaml"}
@@ -74,32 +75,8 @@ def _tree_line(node: Node) -> str:
     return line
 
 
-def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
-    parser = argparse.ArgumentParser(
-        prog="krang",
-        description=(
-            "Shred documents into node rows with DuckDB. Use krang shell for interactive SQL "
-            "or krang explore DATABASE to browse the pathways in a DuckDB output."
-        ),
-        epilog=(
-            "Formats default to file extensions, then XML/JSON detection and JSON Lines output. "
-            "DuckDB output requires a new file."
-        ),
-        allow_abbrev=False,
-    )
-    inputs = parser.add_argument_group("input")
-    paths = inputs.add_mutually_exclusive_group()
-    paths.add_argument(
-        "file", nargs="?", metavar="INPUT", help="input path (or use -i)"
-    )
-    paths.add_argument(
-        "-i", "--input", metavar="PATH", help="file or - for stdin (default)"
-    )
-    inputs.add_argument(
-        "--sql",
-        metavar="SELECT",
-        help="SELECT document and optionally document_id; attach INPUT as src (read-only)",
-    )
+def _reader_options(parser: argparse.ArgumentParser) -> None:
+    inputs = parser.add_argument_group("reader")
     inputs.add_argument(
         "--documents",
         metavar="PATH",
@@ -123,6 +100,191 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
     inputs.add_argument(
         "--format", dest="reader", choices=_INPUTS, help=argparse.SUPPRESS
     )
+    processing = parser.add_argument_group("processing")
+    processing.add_argument(
+        "--no-header",
+        dest="header",
+        action="store_false",
+        help="read all CSV/TSV rows as arrays instead of using the first row as names",
+    )
+    processing.add_argument(
+        "--preserve-whitespace",
+        action="store_true",
+        help="keep XML whitespace-only text nodes containing a newline (skipped by default)",
+    )
+    processing.add_argument(
+        "--embedded",
+        type=Path,
+        metavar="RULES.json",
+        help="parse selected values as embedded documents",
+    )
+
+
+def _skip_options(parser: argparse.ArgumentParser) -> None:
+    processing = parser.add_argument_group("variant policy")
+    processing.add_argument(
+        "--variant-skip-attribute",
+        action="append",
+        default=[],
+        metavar="NAME[,NAME...]",
+        help="don't distinguish variants by these XML/HTML attributes; they stay in nodes "
+        "(repeatable)",
+    )
+    processing.add_argument(
+        "--variant-skip-delimiter",
+        metavar="DELIMITER",
+        help="separates names in --variant-skip-attribute (default: comma)",
+    )
+
+
+def _normalize_skips(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.variant_skip_delimiter is not None and not args.variant_skip_attribute:
+        parser.error("--variant-skip-delimiter requires --variant-skip-attribute")
+    if args.variant_skip_delimiter == "":
+        parser.error("--variant-skip-delimiter expects a nonempty delimiter")
+    # HTML attribute names can contain commas, but never whitespace
+    args.variant_skip_attribute = [
+        name.strip()
+        for names in args.variant_skip_attribute
+        for name in names.split(args.variant_skip_delimiter or ",")
+    ]
+    if "" in args.variant_skip_attribute:
+        parser.error("--variant-skip-attribute expects an attribute name")
+
+
+def _normalize_input(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    args.namespaces = {}
+    for value in args.namespace:
+        prefix, _, uri = value.partition("=")
+        if not prefix or not uri:
+            parser.error("--namespace expects PREFIX=URI")
+        args.namespaces[prefix] = uri
+    args.file = args.input or args.file or "-"
+    args.output = args.output or "-"
+    if args.reader is None and args.sql is None:
+        args.reader = _INPUT_SUFFIXES.get(Path(args.file).suffix[1:].lower())
+    elif args.reader == "auto":
+        args.reader = None
+
+
+def table_options(parser: argparse.ArgumentParser, kind: str) -> None:
+    parser.add_argument("--schema", default="main")
+    parser.add_argument("--nodes", default="nodes")
+    if kind != "shred":
+        parser.add_argument("--pathways", default="pathways")
+    if kind in ("pathways", "variants"):
+        parser.add_argument("--node-pathways", help="default: node_<pathways>")
+    if kind in ("variants", "explore"):
+        parser.add_argument("--variants", default="variants")
+        parser.add_argument("--node-variants", help="default: node_<variants>")
+
+
+def tables_from(args: argparse.Namespace) -> Tables:
+    return Tables.named(
+        **{k: v for k, v in vars(args).items() if k in Tables.__dataclass_fields__}
+    )
+
+
+def _shred_arguments(
+    argv: list[str],
+) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    parser = argparse.ArgumentParser(
+        prog="krang shred",
+        allow_abbrev=False,
+        description="Append complete documents to a DuckDB nodes table.",
+        usage="krang shred [options] INPUT (DATABASE | -o DATABASE)",
+    )
+    parser.add_argument("paths", nargs="*", metavar="PATH")
+    parser.add_argument("-i", "--input", help="input path or - for stdin")
+    parser.add_argument(
+        "-o", "--output", help="DuckDB file instead of final positional argument"
+    )
+    parser.add_argument(
+        "--recreate", action="store_true", help="replace the target nodes table"
+    )
+    table_options(parser, "shred")
+    _reader_options(parser)
+    args = parser.parse_intermixed_args(argv)
+    if args.output is None and len(args.paths) == (1 if args.input else 2):
+        args.output = args.paths.pop()
+    if (
+        not args.output
+        or args.output == "-"
+        or len(args.paths) > (0 if args.input else 1)
+    ):
+        parser.error(
+            "provide a DuckDB target as the final argument or --output, not both"
+        )
+    args.file = args.paths[0] if args.paths else None
+    args.sql = None
+    args.writer = "nodes"
+    args.variant_skip_attribute = []
+    _normalize_input(parser, args)
+    return parser, args
+
+
+def _enrichment(kind: str, argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog=f"krang {kind}",
+        allow_abbrev=False,
+        description=f"Add missing {kind} and occurrence links to a DuckDB file.",
+    )
+    parser.add_argument("database", type=Path)
+    table_options(parser, kind)
+    parser.add_argument(
+        "--recreate",
+        action="store_true",
+        help="rebuild definitions and links for all documents",
+    )
+    if kind == "variants":
+        _skip_options(parser)
+    args = parser.parse_args(argv)
+    if kind == "variants":
+        _normalize_skips(parser, args)
+    try:
+        tables = tables_from(args)
+        with duckdb.connect(str(args.database.resolve(strict=True))) as db:
+            enrich(
+                db,
+                tables,
+                kind,
+                skips=getattr(args, "variant_skip_attribute", []),
+                recreate=args.recreate,
+            )
+    except (OSError, ValueError, duckdb.Error) as exc:
+        print(f"krang {kind}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    parser = argparse.ArgumentParser(
+        prog="krang",
+        description=(
+            "Use krang shred, krang pathways and krang variants for incremental DuckDB storage. "
+            "Use krang shell for interactive SQL "
+            "or krang explore DATABASE to browse the pathways in a DuckDB output."
+        ),
+        epilog=(
+            "Formats default to file extensions, then XML/JSON detection and JSON Lines output. "
+            "One-shot DuckDB output requires a new file. Use krang shred to append."
+        ),
+        allow_abbrev=False,
+    )
+    inputs = parser.add_argument_group("input")
+    paths = inputs.add_mutually_exclusive_group()
+    paths.add_argument(
+        "file", nargs="?", metavar="INPUT", help="input path (or use -i)"
+    )
+    paths.add_argument(
+        "-i", "--input", metavar="PATH", help="file or - for stdin (default)"
+    )
+    inputs.add_argument(
+        "--sql",
+        metavar="SELECT",
+        help="SELECT document and optionally document_id; attach INPUT as src (read-only)",
+    )
+    _reader_options(parser)
     outputs = parser.add_argument_group("output")
     outputs.add_argument(
         "-o",
@@ -155,37 +317,7 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         help="show each distinct pathway and variant with counts, instead of nodes",
     )
     formats.add_argument("--parquet", metavar="PATH", help=argparse.SUPPRESS)
-    processing = parser.add_argument_group("processing")
-    processing.add_argument(
-        "--no-header",
-        dest="header",
-        action="store_false",
-        help="read all CSV/TSV rows as arrays instead of using the first row as names",
-    )
-    processing.add_argument(
-        "--preserve-whitespace",
-        action="store_true",
-        help="keep XML whitespace-only text nodes containing a newline (skipped by default)",
-    )
-    processing.add_argument(
-        "--embedded",
-        type=Path,
-        metavar="RULES.json",
-        help="parse selected values as embedded documents",
-    )
-    processing.add_argument(
-        "--variant-skip-attribute",
-        action="append",
-        default=[],
-        metavar="NAME[,NAME...]",
-        help="don't distinguish variants by these XML/HTML attributes; they stay in nodes "
-        "(repeatable; for DuckDB, a Parquet folder or --pathways)",
-    )
-    processing.add_argument(
-        "--variant-skip-delimiter",
-        metavar="DELIMITER",
-        help="separates names in --variant-skip-attribute (default: comma)",
-    )
+    _skip_options(parser)
     # Old scripts use -t both before and after the input path. A format name
     # following -t takes precedence; --tree remains unambiguous.
     for i, arg in enumerate(argv):
@@ -200,18 +332,7 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         args.output, args.writer = args.parquet, "parquet"
     if args.sql is not None and args.documents is not None:
         parser.error("choose either --sql or --documents to define document boundaries")
-    args.namespaces = {}
-    for value in args.namespace:
-        prefix, _, uri = value.partition("=")
-        if not prefix or not uri:
-            parser.error("--namespace expects PREFIX=URI")
-        args.namespaces[prefix] = uri
-    args.file = args.input or args.file or "-"
-    args.output = args.output or "-"
-    if args.reader is None and args.sql is None:
-        args.reader = _INPUT_SUFFIXES.get(Path(args.file).suffix[1:].lower())
-    elif args.reader == "auto":
-        args.reader = None
+    _normalize_input(parser, args)
     folder = args.output.endswith(("/", os.sep))
     if folder and args.writer in (None, "parquet"):
         args.writer = "parquet-folder"
@@ -227,18 +348,7 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         parser.error(
             "--variant-skip-attribute requires DuckDB output, a Parquet folder or --pathways"
         )
-    if args.variant_skip_delimiter is not None and not args.variant_skip_attribute:
-        parser.error("--variant-skip-delimiter requires --variant-skip-attribute")
-    if args.variant_skip_delimiter == "":
-        parser.error("--variant-skip-delimiter expects a nonempty delimiter")
-    # HTML attribute names can contain commas, but never whitespace
-    args.variant_skip_attribute = [
-        name.strip()
-        for names in args.variant_skip_attribute
-        for name in names.split(args.variant_skip_delimiter or ",")
-    ]
-    if "" in args.variant_skip_attribute:
-        parser.error("--variant-skip-attribute expects an attribute name")
+    _normalize_skips(parser, args)
     return parser, args
 
 
@@ -256,7 +366,12 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, duckdb.Error) as exc:
             print(f"krang shell: {exc}", file=sys.stderr)
             return 1
-    parser, args = _arguments(argv)
+    if argv and argv[0] in ("pathways", "variants"):
+        return _enrichment(argv[0], argv[1:])
+    if argv and argv[0] == "shred":
+        parser, args = _shred_arguments(argv[1:])
+    else:
+        parser, args = _arguments(argv)
     source = Path(args.file) if args.file != "-" else None
     if source is None and args.sql is None:
         source = sys.stdin.buffer
@@ -276,7 +391,7 @@ def main(argv: list[str] | None = None) -> int:
         if target is None and isinstance(sys.stdout, TextIOWrapper):
             sys.stdout.reconfigure(encoding="utf-8", errors="strict", newline="")
         with destination(target, args.writer) as path:
-            database = str(path) if args.writer == "duckdb" else ":memory:"
+            database = str(path) if args.writer in ("duckdb", "nodes") else ":memory:"
             with duckdb.connect(database) as db:
                 query, params = document_query(
                     db,
@@ -292,7 +407,17 @@ def main(argv: list[str] | None = None) -> int:
                     variant_skip_attribute=args.variant_skip_attribute,
                     binary_text=args.writer in ("jsonl", "tree"),
                 )
-                export(db, query, params, args.writer, path, _tree_line)
+                if args.writer == "nodes":
+                    append_nodes(
+                        db,
+                        tables_from(args),
+                        query,
+                        params,
+                        selected=args.documents is not None,
+                        recreate=args.recreate,
+                    )
+                else:
+                    export(db, query, params, args.writer, path, _tree_line)
         sys.stdout.flush()
     except BrokenPipeError:
         # A consumer like `head` finished early. Avoid a second flush at exit.

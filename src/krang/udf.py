@@ -9,6 +9,7 @@ from typing import cast
 import duckdb
 
 from .embedded import Rule, index_rules
+from .enrichment import register_enrichment
 from .model import Format, Node, ShredError
 from .output import text_value
 from .parse import ParseOptions, _shreds
@@ -121,7 +122,10 @@ def register_udf(
     header: bool = True,
     _binary_text: bool = False,
 ) -> None:
-    """Register krang(), krang_rows() and krang_layers() on this connection.
+    """Register the parser and stored-node enrichment macros on this connection.
+
+    krang_pathways(nodes) and krang_variants(nodes, paths, links) take table
+    names and return one definition per associated occurrence.
 
     SQL documents and namespaces override the registered selector and individual
     prefix bindings for that call. Selection adds a one-based document_id per
@@ -212,5 +216,6 @@ def register_udf(
         connection.create_function(
             name, function, return_type=return_type, side_effects=on_skip is not None
         )
+    register_enrichment(connection)
     for macro in macros(documents=documents is not None, binary=_binary_text):
         connection.execute("CREATE TEMP MACRO " + macro)

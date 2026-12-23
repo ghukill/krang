@@ -15,6 +15,9 @@ from typing import Any
 
 import duckdb
 
+from .cli import table_options, tables_from
+from .store import Tables
+
 _PATHS = 18
 _VALUES = 10
 _ATTRIBUTES = "STRUCT(step INTEGER, name VARCHAR, namespace VARCHAR, value VARCHAR)[]"
@@ -46,9 +49,9 @@ FROM counts JOIN docs USING (source, document_id);
 
 -- Independent loads may each have added the same definition.
 CREATE TEMP TABLE definitions AS
-SELECT DISTINCT ON (variant_id) variant_id, pathway_id, attributes FROM variants;
+SELECT DISTINCT ON (variant_id) variant_id, pathway_id, attributes FROM {variants};
 CREATE TEMP TABLE structures AS
-SELECT DISTINCT ON (pathway_id) pathway_id, path, steps FROM pathways;
+SELECT DISTINCT ON (pathway_id) pathway_id, path, steps FROM {pathways};
 """
 
 # Attributes set on the last step only: descendants repeat inherited values.
@@ -118,14 +121,26 @@ def _offset(value: object) -> int:
 
 
 class Explorer:
-    def __init__(self, db: duckdb.DuckDBPyConnection, name: str) -> None:
-        tables = {row[0] for row in db.sql("SHOW TABLES").fetchall()}
-        columns = set(db.table("nodes").columns) if "nodes" in tables else set()
-        if not {"pathways", "variants"} <= tables or "variant_id" not in columns:
+    def __init__(
+        self, db: duckdb.DuckDBPyConnection, name: str, tables: Tables | None = None
+    ) -> None:
+        tables = tables or Tables.named()
+        self._from = f"FROM {tables.nodes} n"
+        self._variants = tables.variants
+        try:
+            columns = set(db.table(tables.nodes).columns)
+            db.table(tables.pathways)
+            db.table(tables.variants)
+            if "variant_id" not in columns:
+                db.table(tables.node_variants)
+                self._from += (
+                    f" LEFT JOIN {tables.node_variants} USING (document_id, node_id)"
+                )
+        except duckdb.CatalogException as exc:
             raise ValueError(
                 "expected nodes, pathways and variants tables; "
-                "create them with krang INPUT -o OUTPUT.duckdb"
-            )
+                "run krang pathways and krang variants first"
+            ) from exc
         self.db = db
         self.lock = threading.Lock()
         self.columns = columns
@@ -136,9 +151,9 @@ class Explorer:
         )
         db.execute(
             f"CREATE TEMP VIEW occurrences AS SELECT {keys}, node_id, parent_id, "
-            "kind, name, value, variant_id FROM nodes"
+            f"kind, name, value, variant_id {self._from}"
         )
-        db.execute(_SETUP)
+        db.execute(_SETUP.format(pathways=tables.pathways, variants=tables.variants))
         self.sources: dict[str, dict[str, Any]] = {
             source: {"docs": docs, "attributes": []}
             for source, docs in db.execute(
@@ -210,7 +225,7 @@ class Explorer:
         keys = [key for key in ("source", "document_id") if key in self.columns]
         lines = [
             f"SELECT {', '.join(f'n.{key}' for key in [*keys, 'node_id', 'value'])}",
-            "FROM nodes n JOIN variants v USING (variant_id)",
+            f"{self._from} JOIN {self._variants} v USING (variant_id)",
             f"WHERE v.pathway_id = {row['pathway_id']}",
         ]
         if "source" in self.columns:
@@ -342,8 +357,11 @@ def explore(argv: list[str]) -> int:
         allow_abbrev=False,
     )
     parser.add_argument(
-        "database", type=Path, help="DuckDB file written by krang INPUT -o DATABASE"
+        "database",
+        type=Path,
+        help="DuckDB file containing nodes, pathways and variants",
     )
+    table_options(parser, "explore")
     parser.add_argument(
         "--no-browser", action="store_true", help="print the URL without opening it"
     )
@@ -362,7 +380,9 @@ def explore(argv: list[str]) -> int:
             duckdb.connect(
                 str(path), read_only=True, config={"enable_external_access": False}
             ) as db,
-            ExplorerServer(Explorer(db, path.name), args.port) as server,
+            ExplorerServer(
+                Explorer(db, path.name, tables_from(args)), args.port
+            ) as server,
         ):
             print(server.url, flush=True)
             print("Local explorer ready. Press Ctrl-C to stop.", file=sys.stderr)

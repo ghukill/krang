@@ -186,8 +186,11 @@ def destination(target: Path | None, writer: str) -> Generator[Path | None, None
     if target is not None and writer == "parquet-folder":
         with staged_folder(target) as staged:
             yield staged
+    elif target is not None and writer == "nodes" and target.exists():
+        # Existing databases must be updated transactionally, not replaced.
+        yield target.resolve()
     elif target is not None:
-        with staged_file(target, replace=writer != "duckdb") as staged:
+        with staged_file(target, replace=writer not in ("duckdb", "nodes")) as staged:
             yield staged
     elif writer in ("jsonl", "tree", "pathways"):
         yield None
