@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import chain
 from typing import Protocol, cast, get_args
 
 from .documents import select_elements
 from .embedded import Rule, decode, index_rules
 from .model import Format, Node, ShredError, Step, with_paths
-from .parse_csv import parse_csv, parse_tsv
+from .parse_csv import parse_delimited
 from .parse_html import parse_html
 from .parse_json import parse_json, select_json
 from .parse_toml import parse_toml
@@ -22,14 +22,20 @@ class _Reader(Protocol):
 
 Input = str | bytes | _Reader
 _TEXT_PARSERS = {
-    "csv": parse_csv,
-    "tsv": parse_tsv,
     "html": parse_html,
     "toml": parse_toml,
     "yaml": parse_yaml,
 }
 _Skip = Callable[[int, str], None]
 _CHUNK_SIZE = 64 * 1024
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ParseOptions:
+    """Format settings shared by the outer document and all embedded documents."""
+
+    header: bool = True
+    preserve_whitespace: bool = False
 
 
 def _chunks(source: Input) -> Iterator[bytes | str]:
@@ -83,6 +89,7 @@ def _documents(
     format: Format | None,
     selector: str | None,
     namespaces: dict[str, str],
+    options: ParseOptions,
 ) -> Iterator[Iterator[Node]]:
     chunks = _chunks(source)
     if format is None:
@@ -93,7 +100,7 @@ def _documents(
     if selector is not None and format not in ("xml", "json", "html"):
         raise ShredError("document selection requires XML, JSON or HTML input")
     if format == "xml":
-        nodes = parse_xml(chunks)
+        nodes = parse_xml(chunks, preserve_whitespace=options.preserve_whitespace)
     elif format == "json":
         if selector is not None:
             yield from select_json(_read_all(chunks), selector)
@@ -109,7 +116,10 @@ def _documents(
             )
         except UnicodeDecodeError as exc:
             raise ShredError(f"invalid UTF-8 for {format}: {exc}") from exc
-        nodes = _TEXT_PARSERS[format](text)
+        if format in ("csv", "tsv"):
+            nodes = parse_delimited(text, format, header=options.header)
+        else:
+            nodes = _TEXT_PARSERS[format](text)
 
     if selector is None:
         yield nodes
@@ -123,6 +133,7 @@ def _expand(
     nodes: Iterable[Node],
     rules: dict[tuple[Step, ...], Rule],
     on_skip: _Skip | None,
+    options: ParseOptions,
     parent: Node | None = None,
 ) -> Iterator[Node]:
     # Each parser numbers a local preorder. Only the open ancestry is needed
@@ -156,12 +167,21 @@ def _expand(
         try:
             # Don't publish a prefix if the last byte invalidates this child.
             data = decode(current.value, rule.handlers)
-            parsed = list(iter_nodes(data, format=rule.format))
+            parsed = list(
+                iter_nodes(
+                    data,
+                    format=rule.format,
+                    header=options.header,
+                    preserve_whitespace=options.preserve_whitespace,
+                )
+            )
         except ShredError as exc:
             if on_skip is not None:
                 on_skip(current.node_id, str(exc))
             continue
-        for child in _expand(parsed, index_rules(rule.nested), on_skip, current):
+        for child in _expand(
+            parsed, index_rules(rule.nested), on_skip, options, current
+        ):
             yield child
             next_id = child.node_id + 1
         del parsed
@@ -173,10 +193,13 @@ def iter_nodes(
     format: Format | None = None,
     embedded: Iterable[Rule] = (),
     on_skip: _Skip | None = None,
+    preserve_whitespace: bool = False,
+    header: bool = True,
 ) -> Iterator[Node]:
     """Internal parser iterator for one input. No DuckDB calls, even when nested."""
     rules = index_rules(embedded)
-    for nodes in _shreds(source, format, None, {}, rules, on_skip):
+    options = ParseOptions(header=header, preserve_whitespace=preserve_whitespace)
+    for nodes in _shreds(source, format, None, {}, rules, on_skip, options):
         yield from nodes
 
 
@@ -187,8 +210,11 @@ def _shreds(
     namespaces: dict[str, str],
     rules: dict[tuple[Step, ...], Rule],
     on_skip: _Skip | None,
+    options: ParseOptions,
 ) -> Iterator[Iterator[Node]]:
     """Keep document boundaries outside Node; expand embeddings after selection."""
-    for content in _documents(source, format, selector, namespaces):
+    for content in _documents(source, format, selector, namespaces, options):
         nodes = chain((Node(0, None, None, None, 0, "document"),), content)
-        yield _expand(nodes, rules, on_skip) if rules else nodes
+        if rules:
+            nodes = _expand(nodes, rules, on_skip, options)
+        yield nodes

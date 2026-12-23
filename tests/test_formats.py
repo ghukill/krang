@@ -4,17 +4,52 @@ import unittest
 from importlib.util import find_spec
 from unittest.mock import patch
 
-from krang import Format, ShredError
+from krang import Format, ShredError, shred
 from krang.parse import iter_nodes
 from tests.test_cli import cli
 
 
 class TestFormats(unittest.TestCase):
-    def test_csv_is_positional_and_lossless_for_cell_values(self):
+    def test_csv_rows_match_json_objects_including_duplicate_and_blank_names(self):
+        data = '\ufeffid,id,, a.b \r\n007,,"one,two",3\r\n\r\n last \r\n'
+        expected = '[{"id":"007","id":"","":"one,two"," a.b ":"3"},{},{"id":" last "}]'
+        self.assertEqual(
+            list(iter_nodes(data, format="csv")), list(iter_nodes(expected))
+        )
+        for source in ("", "id,id,notes\n"):
+            self.assertEqual(
+                list(iter_nodes(source, format="csv")), list(iter_nodes("[]"))
+            )
+
+    def test_extra_cells_are_positional_not_empty_named_members(self):
+        nodes = iter_nodes("a,\n1,2,3", format="csv")
+        self.assertEqual(
+            [
+                (n.relationship, n.position, n.name, n.value)
+                for n in nodes
+                if n.kind == "string"
+            ],
+            [("member", 1, "a", "1"), ("member", 2, "", "2"), ("item", 3, None, "3")],
+        )
+
+    def test_no_header_keeps_the_first_row_in_csv_and_tsv(self):
+        expected = shred('[["id","value"],["1","007"]]').order("node_id").fetchall()
+        for fmt, sep in (("csv", ","), ("tsv", "\t")):
+            data = f"id{sep}value\n1{sep}007\n"
+            nodes = shred(data, format=fmt, header=False)
+            self.assertEqual(nodes.order("node_id").fetchall(), expected)
+            result = cli("-f", fmt, "--no-header", data=data.encode())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                [json.loads(row) for row in result.stdout.splitlines()],
+                nodes.project("* EXCLUDE (variant_id)").order("node_id").to_dicts(),
+            )
+
+    def test_headerless_csv_is_positional_and_lossless_for_cell_values(self):
         source = io.BytesIO(
             b'\xef\xbb\xbfid,id,notes\r\n007,,"a\r\nb"\r\n\r\n last \r\n'
         )
-        nodes = list(iter_nodes(source, format="csv"))
+        nodes = list(iter_nodes(source, format="csv", header=False))
         self.assertFalse(source.closed)
         rows = [n for n in nodes if n.parent_id == 1]
         self.assertEqual([r.position for r in rows], [1, 2, 3, 4])
@@ -30,9 +65,11 @@ class TestFormats(unittest.TestCase):
     def test_tsv_preserves_tabs_and_quoted_multiline_fields(self):
         source = 'a\tb\t\r\n"a\tb"\t"c\r\nd"\t,e'
         cells = [
-            n.value for n in iter_nodes(source, format="tsv") if n.kind == "string"
+            (n.name, n.value)
+            for n in iter_nodes(source, format="tsv")
+            if n.kind == "string"
         ]
-        self.assertEqual(cells, ["a", "b", "", "a\tb", "c\r\nd", ",e"])
+        self.assertEqual(cells, [("a", "a\tb"), ("b", "c\r\nd"), ("", ",e")])
         with self.assertRaisesRegex(ShredError, "TSV"):
             list(iter_nodes('"unfinished', format="tsv"))
 

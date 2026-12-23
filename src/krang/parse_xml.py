@@ -19,7 +19,8 @@ def _name(expanded: str) -> dict[str, str | None]:
 
 
 class _Handler:
-    def __init__(self) -> None:
+    def __init__(self, preserve_whitespace: bool) -> None:
+        self.preserve_whitespace = preserve_whitespace
         self.builder = Builder()
         self.nodes: list[Node] = []
         self.text: list[str] = []
@@ -32,8 +33,17 @@ class _Handler:
     def flush_text(self) -> None:
         # Character data may span chunks, entities, and CDATA boundaries.
         if self.text:
-            self.nodes.append(self.builder.add("text", value="".join(self.text)))
+            value = "".join(self.text)
             self.text.clear()
+            # Filter whole nodes before assigning IDs. Only XML whitespace
+            # counts; a nonbreaking space, for example, is content.
+            if (
+                not self.preserve_whitespace
+                and "\n" in value
+                and not value.strip(" \t\r\n")
+            ):
+                return
+            self.nodes.append(self.builder.add("text", value=value))
 
     def start(self, name: str, attrs: dict[str, str]) -> None:
         self.flush_text()
@@ -70,8 +80,10 @@ def _reject_doctype(*args) -> None:
     raise ShredError("XML DOCTYPE declarations are not supported")
 
 
-def parse_xml(chunks: Iterable[bytes | str]) -> Iterator[Node]:
-    handler = _Handler()
+def parse_xml(
+    chunks: Iterable[bytes | str], *, preserve_whitespace: bool = False
+) -> Iterator[Node]:
+    handler = _Handler(preserve_whitespace)
     parser = expat.ParserCreate(namespace_separator=_SEP)
     parser.namespace_prefixes = True
     parser.buffer_text = True

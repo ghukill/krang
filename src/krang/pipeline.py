@@ -30,6 +30,8 @@ def shred(
     source: Source | None = None,
     *,
     format: Format | None = None,
+    header: bool = True,
+    preserve_whitespace: bool = False,
     sql: str | None = None,
     documents: str | None = None,
     namespaces: dict[str, str] | None = None,
@@ -41,6 +43,10 @@ def shred(
 
     Strings and bytes are documents. Use a Path for a file. Streams stay open.
     Select matches with documents, or supply a trusted SELECT via sql instead.
+    CSV and TSV use the first row as member names, not data. Pass header=False
+    to read every row as an array instead. Cell values are always strings.
+    XML skips whitespace-only text nodes containing a newline unless
+    preserve_whitespace=True. Other text is never trimmed.
     The database also holds the pathways and variants tables that nodes refer to.
     For an existing DuckDB connection, use register_udf directly.
     """
@@ -50,6 +56,8 @@ def shred(
             db,
             source,
             format=format,
+            header=header,
+            preserve_whitespace=preserve_whitespace,
             sql=sql,
             documents=documents,
             namespaces=namespaces,
@@ -79,6 +87,8 @@ def document_query(
     embedded: Iterable[Rule],
     on_skip: Callable[[int, str], None] | None,
     variant_skip_attribute: str | Iterable[str] = (),
+    preserve_whitespace: bool = False,
+    header: bool = True,
     binary_text: bool = False,
 ) -> tuple[str, list]:
     """Configure the shredder and select its (document, fmt) inputs.
@@ -94,6 +104,8 @@ def document_query(
         embedded=embedded,
         on_skip=on_skip,
         variant_skip_attribute=variant_skip_attribute,
+        preserve_whitespace=preserve_whitespace,
+        header=header,
         _binary_text=binary_text,
     )
     fmt = "auto" if format is None else format

@@ -140,6 +140,18 @@ class TestVariants(unittest.TestCase):
             ],
         )
 
+    def test_csv_header_names_define_pathways(self):
+        nodes = shred("goober_value,tronic_value\n42,horse\n101,fish", format="csv")
+        self.assertEqual(
+            query(
+                nodes,
+                "SELECT value FROM n JOIN variants USING (variant_id) "
+                "JOIN pathways USING (pathway_id) "
+                "WHERE path = '#array/[]/goober_value' ORDER BY node_id",
+            ),
+            [("42",), ("101",)],
+        )
+
     def test_only_the_document_root_has_no_variant(self):
         for data, format in (
             ("<a b='1'>x<c/>y<!--z--></a>", "xml"),

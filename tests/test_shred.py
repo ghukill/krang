@@ -47,6 +47,25 @@ class TestXML(unittest.TestCase):
         self.assertEqual([n.position for n in nodes if n.name == "b"], [1, 2])
         self.assertFalse(any(n.kind == "text" for n in nodes))
 
+    def test_skip_only_whitespace_with_newlines_before_numbering(self):
+        xml = "<r>\r\n  <a/>\n\t<b/>\n</r>"
+        self.assertEqual(rows(xml), rows("<r><a/><b/></r>"))
+        nodes = shred(xml, preserve_whitespace=True)
+        texts = nodes.filter("kind = 'text'").order("node_id")
+        self.assertEqual(
+            texts.project("position, value").fetchall(),
+            [(1, "\n  "), (3, "\n\t"), (5, "\n")],
+        )
+
+    def test_whitespace_filter_uses_complete_xml_text_nodes(self):
+        source = ShortReads(
+            [b"<p>\n ", b" Hello\n  <b/> <i/>\t  <x/>\n&#160;<y/>\n", b"\t</p>"]
+        )
+        self.assertEqual(
+            [n.value for n in iter_nodes(source) if n.kind == "text"],
+            ["\n  Hello\n  ", " ", "\t  ", "\n\xa0"],
+        )
+
     def test_mixed_content_and_markup(self):
         xml = "<?pre one?><p>There are <em>42</em> cats.<!--ok--> <?inner x?></p><!--end-->"
         nodes = list(iter_nodes(xml))

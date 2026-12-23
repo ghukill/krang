@@ -1,0 +1,10 @@
+<items>
+    <item>
+        <goober id="abc123" type="foo">42</goober>
+        <tronic id="def456">horse</tronic>
+    </item>
+    <item>
+        <goober id="ghi789" type="foo">101</goober>
+        <tronic id="jkl012">fish</tronic>
+    </item>
+</items>

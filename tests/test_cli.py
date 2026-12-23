@@ -139,6 +139,21 @@ class TestCLI(unittest.TestCase):
             ],
         )
 
+    def test_preserve_whitespace(self):
+        xml = b"<r>\n  <a/>\n</r>"
+        compact = cli("--tree", data=xml)
+        self.assertEqual(compact.returncode, 0, compact.stderr)
+        self.assertEqual(
+            compact.stdout, b"0 document\n  1 element r\n    2 element a\n"
+        )
+        full = cli("--tree", "--preserve-whitespace", data=xml)
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(
+            full.stdout,
+            b'0 document\n  1 element r\n    2 text = "\\n  "\n'
+            b'    3 element a\n    4 text = "\\n"\n',
+        )
+
     def test_tree_displays_non_ascii_without_losing_escapes(self):
         result = cli("-t", data=r'{"書名":"Café\n猫\ud800"}'.encode())
         self.assertEqual(result.returncode, 0, result.stderr)

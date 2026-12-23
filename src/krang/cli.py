@@ -157,6 +157,17 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
     formats.add_argument("--parquet", metavar="PATH", help=argparse.SUPPRESS)
     processing = parser.add_argument_group("processing")
     processing.add_argument(
+        "--no-header",
+        dest="header",
+        action="store_false",
+        help="read all CSV/TSV rows as arrays instead of using the first row as names",
+    )
+    processing.add_argument(
+        "--preserve-whitespace",
+        action="store_true",
+        help="keep XML whitespace-only text nodes containing a newline (skipped by default)",
+    )
+    processing.add_argument(
         "--embedded",
         type=Path,
         metavar="RULES.json",
@@ -272,6 +283,8 @@ def main(argv: list[str] | None = None) -> int:
                     source,
                     sql=args.sql,
                     format=args.reader,
+                    header=args.header,
+                    preserve_whitespace=args.preserve_whitespace,
                     documents=args.documents,
                     namespaces=args.namespaces,
                     embedded=rules,

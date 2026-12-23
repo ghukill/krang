@@ -1,0 +1,12 @@
+{
+  "items": [
+    {
+      "goober": {"id": "abc123", "type": "foo", "value": 42},
+      "tronic": {"id": "def456", "value": "horse"}
+    },
+    {
+      "goober": {"id": "ghi789", "type": "foo", "value": 101},
+      "tronic": {"id": "jkl012", "value": "fish"}
+    }
+  ]
+}

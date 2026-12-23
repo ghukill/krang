@@ -61,6 +61,19 @@ class TestSQL(unittest.TestCase):
             ).fetchall()
             self.assertEqual(rows, [("b", "a", "a")])
 
+    def test_preserve_whitespace_applies_to_embedded_xml_not_json_strings(self):
+        rule = Rule((Step("child", "string", None, None),), "xml")
+        xml = "<r>\n  <a/>\n</r>"
+        for preserve, expected in [(False, [xml]), (True, [xml, "\n  ", "\n"])]:
+            with duckdb.connect() as db:
+                register_udf(db, embedded=[rule], preserve_whitespace=preserve)
+                rows = db.execute(
+                    "SELECT value FROM krang_rows(?, 'json') "
+                    "WHERE value IS NOT NULL ORDER BY node_id",
+                    [json.dumps(xml)],
+                ).fetchall()
+                self.assertEqual([value for (value,) in rows], expected)
+
     def test_jsonpath_preserves_occurrences_and_resets_embedding_rules(self):
         rule = Rule(
             (

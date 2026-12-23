@@ -11,7 +11,7 @@ import duckdb
 from .embedded import Rule, index_rules
 from .model import Format, Node, ShredError
 from .output import text_value
-from .parse import _shreds
+from .parse import ParseOptions, _shreds
 from .variants import Definitions, skip_names
 
 _NODE = {
@@ -117,19 +117,24 @@ def register_udf(
     embedded: Iterable[Rule] = (),
     on_skip: Callable[[int, str], None] | None = None,
     variant_skip_attribute: str | Iterable[str] = (),
+    preserve_whitespace: bool = False,
+    header: bool = True,
     _binary_text: bool = False,
 ) -> None:
     """Register krang(), krang_rows() and krang_layers() on this connection.
 
     SQL documents and namespaces override the registered selector and individual
     prefix bindings for that call. Selection adds a one-based document_id per
-    match, scoped to the input value.
+    match, scoped to the input value. Set preserve_whitespace=True to keep
+    XML whitespace-only text nodes containing a newline. CSV and TSV use the
+    first row as names; pass header=False to read all rows as arrays.
 
     krang_layers() returns nodes, pathways and variants from one parse. Attributes
     named in variant_skip_attribute stay in nodes but don't distinguish variants.
     """
     skip = skip_names(variant_skip_attribute)
     rules = index_rules(embedded)
+    options = ParseOptions(header=header, preserve_whitespace=preserve_whitespace)
     bindings = dict(namespaces or {})
     if documents is not None and not documents.strip():
         raise ValueError("empty --documents selector")
@@ -147,7 +152,7 @@ def register_udf(
             raise TypeError("krang expects a text or binary document")
         format = None if fmt == "auto" else cast(Format, fmt)
         rows = []
-        groups = _shreds(document, format, selector, prefixes, rules, on_skip)
+        groups = _shreds(document, format, selector, prefixes, rules, on_skip, options)
         for i, nodes in enumerate(groups, 1):
             start = len(rows)
             if definitions is not None:

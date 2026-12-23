@@ -196,8 +196,18 @@ class TestEmbedded(unittest.TestCase):
         self.assertEqual(nodes[-1].value, "still here")
         self.assertEqual(nodes[nodes[-1].parent_id or 0].name, "p")
 
+    def test_header_setting_applies_to_embedded_csv(self):
+        data = json.dumps({"data": "id\n007"})
+        for header, expected in [
+            (True, [("id", "007")]),
+            (False, [(None, "id"), (None, "007")]),
+        ]:
+            nodes = shred(data, embedded=[Rule(FIELD, "csv")], header=header)
+            cells = nodes.filter("kind = 'string' AND depth > 2").order("node_id")
+            self.assertEqual(cells.project("name, value").fetchall(), expected)
+
     def test_parquet_includes_embedded_documents(self):
-        data = '{"data":"id,id"}'
+        data = json.dumps({"data": "id,id\n1,2"})
         rules = [Rule(FIELD, "csv")]
         with TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "nodes.parquet")

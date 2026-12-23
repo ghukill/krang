@@ -11,8 +11,17 @@ from .udf import macros, register_udf
 
 
 def shell(argv: list[str]) -> int:
+    # Only consume leading Krang flags; leave DuckDB's arguments untouched.
+    flags = set()
+    while argv and argv[0] in ("--no-header", "--preserve-whitespace"):
+        flags.add(argv[0])
+        argv = argv[1:]
     with duckdb.connect() as db, TemporaryDirectory() as tmp:
-        register_udf(db)
+        register_udf(
+            db,
+            header="--no-header" not in flags,
+            preserve_whitespace="--preserve-whitespace" in flags,
+        )
         # The remote CLI has its own session. Publish both macros in the
         # shared in-memory catalog as well as the registering session.
         for macro in macros():
