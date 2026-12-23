@@ -72,6 +72,32 @@ class TestRelation(unittest.TestCase):
                 )
                 self.assertEqual(pairs[2][1], pairs[3][1])
 
+    def test_json_lines_match_individual_json_shreds(self):
+        records = ['{"x":-0,"x":1.2300e+400}', '[true,"猫"]', "null"]
+        data = "\r\n\n".join(records)
+        expected = [
+            (i, *row)
+            for i, record in enumerate(records, 1)
+            for row in shred(record).order("node_id").fetchall()
+        ]
+        path = Path(self.enterContext(TemporaryDirectory())) / "it's[1].NDJSON"
+        path.write_text(data, encoding="utf-8")
+        path.with_name("it's1.NDJSON").write_text("not JSON")
+        stream = io.BytesIO(data.encode())
+        for nodes in (
+            shred(path),
+            shred(data, format="jsonl"),
+            shred(stream, format="ndjson"),
+        ):
+            self.assertEqual(nodes.order("document_id, node_id").fetchall(), expected)
+        self.assertFalse(stream.closed)
+
+    def test_json_lines_already_define_document_boundaries(self):
+        with self.assertRaisesRegex(ValueError, "JSON Lines"):
+            shred(b"[1]\n[2]", format="jsonl", documents="$[*]")
+        with self.assertRaisesRegex(ValueError, "JSON Lines"):
+            shred(sql="SELECT 'true' AS document", format="ndjson")
+
     def test_selection_and_registration_are_isolated(self):
         xml = '<c xmlns="urn:o"><t>cat</t><t>dog</t></c>'
         matches = shred(xml, documents="/o:c/o:t", namespaces={"o": "urn:o"})

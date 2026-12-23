@@ -140,6 +140,19 @@ WHERE n.value = '42';
 
 `pathways` and `variants` store distinct definitions. `node_pathways` and `node_variants` associate occurrences with them. The display `path` is a label, not an identifier; query `steps` for structure.
 
+### JSON Lines input
+
+```sh
+krang shred part_000.jsonl -o works.duckdb
+printf '{"id":1}\n{"id":2}\n' | krang shred - --from jsonl --to tree
+```
+
+Krang reads `.jsonl` and `.ndjson` files with DuckDB's `read_ndjson_objects()` rather than loading the entire file into one BLOB. Each nonblank line is a separate JSON document. Duplicate keys and exact number tokens are preserved. A malformed record aborts the append.
+
+`krang shred` assigns each record a fresh UUID in the database. Other exports and Python's `krang.shred(Path("part_000.jsonl"))` use one-based record numbers for `document_id`. Node IDs restart at zero in each document.
+
+Use `--from jsonl` (or `ndjson`) for stdin or other extensions, and `format="jsonl"` for Python strings, bytes or streams. Non-file inputs are copied to a temporary file for DuckDB. JSON Lines already sets the document boundaries, so don't combine it with `--documents` or `--sql`.
+
 ### Incremental enrichment
 
 Append more documents with `krang shred`, then rerun `krang pathways` and `krang variants`. Each command checks **its own link table**, computes with complete documents, and adds only missing associations. Running either again with no new input is a no-op. Variants require pathway links for the pending documents. Neither command changes nodes.

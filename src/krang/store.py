@@ -151,16 +151,22 @@ def append_nodes(
     try:
         db.execute(f"CREATE SCHEMA IF NOT EXISTS {tables.schema}")
         exists = _existing_outputs(db, tables, "nodes", recreate)
-        rows = f"SELECT unnest(krang(document, fmt), recursive := true) FROM ({query})"
         if selected:
             rows = f"""
-                WITH selected AS MATERIALIZED ({rows}),
-                     ids AS (SELECT document_id, uuid() AS id FROM selected GROUP BY document_id)
+                WITH selected AS MATERIALIZED (
+                    SELECT unnest(krang(document, fmt), recursive := true) FROM ({query})
+                ), ids AS (
+                    SELECT document_id, uuid() AS id FROM selected GROUP BY document_id
+                )
                 SELECT ids.id AS document_id, selected.* EXCLUDE (document_id)
                 FROM selected JOIN ids USING (document_id)
             """
         else:
-            rows = f"SELECT (SELECT uuid()) AS document_id, * FROM ({rows})"
+            # Assign one UUID per input record before expanding it into nodes.
+            rows = f"""
+                SELECT id AS document_id, unnest(nodes, recursive := true)
+                FROM (SELECT uuid() AS id, krang(document, fmt) AS nodes FROM ({query}))
+            """
         db.execute(f"CREATE TEMP TABLE _krang_stage AS {rows}", params)
         if exists and recreate:
             db.execute(f"DROP TABLE {tables.nodes}")

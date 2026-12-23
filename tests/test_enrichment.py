@@ -279,6 +279,24 @@ class TestIncrementalCommands(unittest.TestCase):
             self.assertEqual(db.sql("FROM node_pathways").fetchall(), [(7,)])
             self.assertNotIn(("pathways",), db.sql("SHOW TABLES").fetchall())
 
+    def test_json_lines_get_fresh_uuids_and_append_atomically(self):
+        source = self.source.with_suffix(".jsonl")
+        source.write_text('{"n":-0,"n":2.00}\n{"n":3}\n')
+        self.run_ok("shred", source, "-o", self.file)
+        self.run_ok("shred", source, "-o", self.file)
+        source.write_text('{"n":4}\n{"bad":')
+        self.run_error("shred", source, self.file)
+        with duckdb.connect(self.file, read_only=True) as db:
+            self.assertEqual(
+                db.sql("""
+                    SELECT typeof(document_id), list(node_id ORDER BY node_id),
+                           list(number_token ORDER BY node_id) FILTER (WHERE name = 'n')
+                    FROM nodes GROUP BY document_id ORDER BY count(*)
+                """).fetchall(),
+                [("UUID", [0, 1, 2], ["3"])] * 2
+                + [("UUID", [0, 1, 2, 3], ["-0", "2.00"])] * 2,
+            )
+
     def test_target_required_and_stdin(self):
         for args in [(self.source,), (self.source, self.file, "-o", self.file)]:
             self.assertEqual(cli("shred", *args).returncode, 2)

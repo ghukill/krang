@@ -12,12 +12,18 @@ from typing import get_args
 
 import duckdb
 
-from . import Format, Node, Rule, Step
+from . import Node, Rule, Step
 from .output import display
-from .pipeline import destination, document_query, export, export_enrichment
+from .pipeline import (
+    InputFormat,
+    destination,
+    document_query,
+    export,
+    export_enrichment,
+)
 from .store import Tables, append_nodes, enrich
 
-_INPUTS = get_args(Format)
+_INPUTS = get_args(InputFormat)
 _INPUT_SUFFIXES = {fmt: fmt for fmt in _INPUTS} | {"htm": "html", "yml": "yaml"}
 _OUTPUTS = ("jsonl", "jsonld", "json-ld", "csv", "tsv", "parquet", "duckdb", "tree")
 
@@ -452,8 +458,9 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("output must not be the rules file")
         with destination(target, args.writer) as path:
             database = str(path) if args.writer in ("duckdb", "nodes") else ":memory:"
-            with duckdb.connect(database) as db:
-                query, params = document_query(
+            with (
+                duckdb.connect(database) as db,
+                document_query(
                     db,
                     source,
                     sql=args.sql,
@@ -466,7 +473,8 @@ def main(argv: list[str] | None = None) -> int:
                     on_skip=_skip if rules else None,
                     variant_skip_attribute=args.variant_skip_attribute,
                     binary_text=args.writer in ("jsonl", "tree"),
-                )
+                ) as (query, params),
+            ):
                 if args.writer == "nodes":
                     append_nodes(
                         db,

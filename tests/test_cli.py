@@ -55,6 +55,23 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(target.read_text(), "0 document\n  1 element a\n")
             self.assertEqual(cli("-t", source).stdout, cli(source, "--tree").stdout)
 
+    def test_json_lines_file_and_stdin(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "records.jsonl"
+        data = b'{"x":1.00}\nnull\n'
+        path.write_bytes(data)
+        for result in (
+            cli(path, "--tree"),
+            cli("shred", "-", "--from", "jsonl", "--to", "tree", data=data),
+        ):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout,
+                b'0 document [1]\n  1 object\n    2 number "x" = 1.00\n'
+                b"0 document [2]\n  1 null\n",
+            )
+        for reader in ("json", "auto"):
+            self.assertIn(b"Extra data", cli(path, "--from", reader).stderr)
+
     def test_inference_and_fallback(self):
         with TemporaryDirectory() as tmp:
             source = Path(tmp) / "data.TSV"

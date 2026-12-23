@@ -11,6 +11,7 @@ from os import PathLike
 from pathlib import Path
 from shutil import copyfileobj
 from tempfile import TemporaryDirectory
+from typing import Literal
 
 import duckdb
 
@@ -20,18 +21,20 @@ from .model import _COLUMNS, Format, Node, Step
 from .model import with_paths as _with_paths
 from .outline import enrichment_outline, outline
 from .output import staged_file, staged_folder
-from .parse import Input, read_stream
+from .parse import Input, _chunks, read_stream
 from .parse_json import _numeric_value
 from .store import Tables, projections, stage_enrichment
 from .udf import register_udf
 
 Source = Input | PathLike[str]
+# JSON Lines frames multiple documents; the parser and embedded rules see JSON.
+InputFormat = Literal[Format, "jsonl", "ndjson"]
 
 
 def shred(
     source: Source | None = None,
     *,
-    format: Format | None = None,
+    format: InputFormat | None = None,
     header: bool = True,
     preserve_whitespace: bool = False,
     sql: str | None = None,
@@ -44,6 +47,8 @@ def shred(
     """Shred once into a DuckDB relation backed by a private in-memory database.
 
     Strings and bytes are documents. Use a Path for a file. Streams stay open.
+    A .jsonl or .ndjson path (or format="jsonl") gives one document per record,
+    with one-based document_id. This cannot be combined with documents or sql.
     Select matches with documents, or supply a trusted SELECT via sql instead.
     CSV and TSV use the first row as member names, not data. Pass header=False
     to read every row as an array instead. Cell values are always strings.
@@ -52,9 +57,16 @@ def shred(
     The database also holds the pathways and variants tables that nodes refer to.
     For an existing DuckDB connection, use register_udf directly.
     """
+    if (
+        format is None
+        and sql is None
+        and isinstance(source, PathLike)
+        and Path(source).suffix.lower() in (".jsonl", ".ndjson")
+    ):
+        format = "jsonl"
     db = duckdb.connect()
     try:
-        query, params = document_query(
+        with document_query(
             db,
             source,
             format=format,
@@ -66,10 +78,10 @@ def shred(
             embedded=embedded,
             on_skip=on_skip,
             variant_skip_attribute=variant_skip_attribute,
-        )
-        # A lazy UDF relation would reread the source and repeat callbacks on
-        # every query. The returned table relation keeps its connection alive.
-        _write_layers(db, query, params)
+        ) as (query, params):
+            # A lazy UDF relation would reread the source and repeat callbacks on
+            # every query. The returned table relation keeps its connection alive.
+            _write_layers(db, query, params)
         if sql is not None and source is not None:
             db.execute("DETACH src")
         return db.table("nodes")
@@ -78,11 +90,26 @@ def shred(
         raise
 
 
+@contextmanager
+def _jsonl_path(source: Source) -> Generator[PathLike[str], None, None]:
+    """Give DuckDB a filename without collecting a stream into one BLOB."""
+    if isinstance(source, PathLike):
+        yield source
+        return
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "input.jsonl"
+        with path.open("wb") as out:
+            for chunk in _chunks(source):
+                out.write(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
+        yield path
+
+
+@contextmanager
 def document_query(
     db: duckdb.DuckDBPyConnection,
     source: Source | None,
     *,
-    format: Format | None,
+    format: InputFormat | None,
     sql: str | None,
     documents: str | None,
     namespaces: dict[str, str] | None,
@@ -92,13 +119,16 @@ def document_query(
     preserve_whitespace: bool = False,
     header: bool = True,
     binary_text: bool = False,
-) -> tuple[str, list]:
+) -> Generator[tuple[str, list], None, None]:
     """Configure the shredder and select its (document, fmt) inputs.
 
     Values are bound as parameters. Only sql is executable.
     """
     if sql is not None and documents is not None:
         raise ValueError("choose either sql or documents to define document boundaries")
+    json_lines = format in ("jsonl", "ndjson")
+    if json_lines and (sql is not None or documents is not None):
+        raise ValueError("JSON Lines input cannot use --sql or --documents")
     register_udf(
         db,
         documents=documents,
@@ -124,23 +154,30 @@ def document_query(
         if "document" not in columns:
             raise ValueError("--sql requires a column named document")
         key = "document_id" if "document_id" in columns else "row_number() OVER ()"
-        return f"SELECT {key} AS document_id, document, ? AS fmt FROM krang_input", [
-            fmt
-        ]
-    if source is None:
+        yield f"SELECT {key} AS document_id, document, ? AS fmt FROM krang_input", [fmt]
+    elif source is None:
         raise TypeError("shred requires a source or sql")
-    if not isinstance(source, PathLike):
+    elif json_lines:
+        # Raw records, not inferred columns: keep duplicate keys and number tokens.
+        query = """
+            SELECT ordinality AS document_id, json::VARCHAR AS document, 'json' AS fmt
+            FROM read_ndjson_objects(?, hive_partitioning = false) WITH ORDINALITY
+        """
+        with _jsonl_path(source) as path:
+            yield query, [glob.escape(str(path))]
+    elif isinstance(source, PathLike):
+        # Preserve bytes for Expat and the JSON decoder. Both file readers
+        # interpret even bound filenames as globs; a Path names one literal file.
+        yield (
+            (
+                "SELECT coalesce((SELECT content FROM read_blob(?)), "
+                "error('input file not found')) AS document, ? AS fmt"
+            ),
+            [glob.escape(str(source)), fmt],
+        )
+    else:
         document = source if isinstance(source, (str, bytes)) else read_stream(source)
-        return "SELECT ? AS document, ? AS fmt", [document, fmt]
-    # read_blob interprets even bound filenames as globs. A Path names one
-    # literal file; preserve the bytes for Expat and the JSON decoder.
-    return (
-        (
-            "SELECT coalesce((SELECT content FROM read_blob(?)), "
-            "error('input file not found')) AS document, ? AS fmt"
-        ),
-        [glob.escape(str(source)), fmt],
-    )
+        yield "SELECT ? AS document, ? AS fmt", [document, fmt]
 
 
 # Documents repeat each other's definitions, and an ID determines its row.
