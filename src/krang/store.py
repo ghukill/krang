@@ -173,6 +173,38 @@ def append_nodes(
         raise
 
 
+def stage_enrichment(
+    db: duckdb.DuckDBPyConnection,
+    tables: Tables,
+    kind: str,
+    skips: list[str],
+    *,
+    pending: bool = False,
+) -> None:
+    """Evaluate once, over either complete pending documents or all input nodes."""
+    register_enrichment(db)
+    source = "_krang_pending" if pending else tables.nodes
+    if kind == "pathways":
+        query = f"FROM krang_pathways('{source}')"
+    else:
+        names = duckdb.ConstantExpression(sorted(skip_names(skips)))
+        query = (
+            f"FROM krang_variants('{source}', '{tables.pathways}', "
+            f"'{tables.node_pathways}', {names})"
+        )
+    db.execute(f"CREATE TEMP TABLE _krang_stage AS {query}")
+
+
+def projections(kind: str, missing: str = "") -> tuple[str, str]:
+    """Split a staged occurrence relation into definitions and links."""
+    ident = "pathway_id" if kind == "pathways" else "variant_id"
+    source = f"FROM _krang_stage {missing}"
+    return (
+        f"SELECT * EXCLUDE ({_KEY}) {source}",
+        f"SELECT {_KEY}, {ident} {source}",
+    )
+
+
 def _enrich(
     db: duckdb.DuckDBPyConnection,
     t: Tables,
@@ -197,16 +229,8 @@ def _enrich(
         db.table(t.pathways)
     if append and not db.sql("FROM _krang_pending LIMIT 1").fetchall():
         return
-    register_enrichment(db)
-    if kind == "pathways":
-        query = "FROM krang_pathways('_krang_pending')"
-    else:
-        names = duckdb.ConstantExpression(sorted(skip_names(skips)))
-        query = f"FROM krang_variants('_krang_pending', '{t.pathways}', '{t.node_pathways}', {names})"
-    db.execute(f"CREATE TEMP TABLE _krang_stage AS {query}")
-    new = f"FROM _krang_stage {missing}"
-    defs = f"SELECT * EXCLUDE ({_KEY}) {new}"
-    associations = f"SELECT {_KEY}, {ident} {new}"
+    stage_enrichment(db, t, kind, skips, pending=True)
+    defs, associations = projections(kind, missing)
     if exists and recreate:
         # On append-only nodes the same occurrence must retain its structural
         # ID. Otherwise rebuilding could leave existing variants dangling.

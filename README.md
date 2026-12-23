@@ -108,7 +108,7 @@ krang shred tests/fixtures/hello-world/hello-world.json -o hello.duckdb
 krang shred tests/fixtures/hello-world/hello-world.csv hello.duckdb
 ```
 
-`shred` takes a file (or `-` for stdin) and a DuckDB target, either as the last argument or with `--output`. It creates the database if needed and appends to `nodes`. Each document gets a fresh UUID, even when you read the same file twice. With `--documents`, each match gets its own UUID. Node and parent IDs are local to a document. **Always join on the document ID too.**
+To store nodes, `shred` takes a file (or `-` for stdin) and a DuckDB target, either as the last argument or with `--output`. It creates the database if needed and appends to `nodes`. Each document gets a fresh UUID, even when you read the same file twice. With `--documents`, each match gets its own UUID. Node and parent IDs are local to a document. **Always join on the document ID too.**
 
 At this point the database holds just 51 nodes. You can close it, move the source files away, and ask where `42` occurs:
 
@@ -156,6 +156,34 @@ This creates `without_ids` and `node_without_ids`. The two XML `goober` elements
 - Use `--schema` (default `main`), `--nodes`, `--pathways` and `--variants` to select tables. Link names default to `node_` plus the definition table name; override with `--node-pathways` or `--node-variants`. Use simple SQL identifiers and pass matching names on each command.
 - `--recreate` rebuilds the selected output, including its links, in one transaction. On `variants` this reapplies the current policy to **every** document. Replacing nodes with dependent enrichments or changing existing pathway links is refused. The CLI uses table comments to recognize its outputs; it will not overwrite unrelated tables.
 - The original `krang INPUT -o NEW.duckdb` remains a one-shot export with `variant_id` on nodes. It is not an incremental target. `--tree`, `--pathways` (the outline), `--sql` and other one-shot exports still work.
+
+### Export results without updating the database
+
+```sh
+krang shred tests/fixtures/hello-world/hello-world.xml --to tree
+krang shred tests/fixtures/hello-world/hello-world.json -o nodes.jsonl
+krang pathways hello.duckdb --to tree
+krang pathways hello.duckdb --to csv > pathways.csv
+krang variants hello.duckdb --variant-skip-attribute id -o variants.parquet
+krang variants hello.duckdb --to jsonld -o variants.jsonld
+```
+
+**Without output options**, `pathways` and `variants` update missing associations in the input database. **With `--to` or `--output`**, they open it read-only and compute over **all** documents, even if every node already has links. Exporting pathways needs only nodes. Exporting variants needs the stored pathways and their links, but not a variants table. The current invocation's skip list applies to the entire export; it never changes or inherits previously stored interpretations. `--recreate` does not apply to exports.
+
+Use `-t`/`--to` to select a format and `-o`/`--output` to write a file. Non-DuckDB formats default to stdout. `-o -` alone selects JSON Lines on stdout. A recognized file extension selects the format unless `--to` overrides it. For `shred`, the final positional target is always a DuckDB file; use `-o` for other files. `krang shred INPUT -o PATH` still defaults to DuckDB for unrecognized extensions.
+
+| Format | Result |
+|---|---|
+| `jsonl` | One node or linked occurrence per line. Enrichments include the document and node IDs alongside the full definition. |
+| `csv`, `tsv` | The same rows with a header. Nested steps, attributes and namespace maps are JSON; `\N` denotes SQL NULL. |
+| `parquet` | A single typed table, including nested columns. |
+| `tree` | Individual nodes for `shred`; an outline with document and occurrence counts for enrichments. Text and attribute links don't inflate owner counts. |
+| `jsonld` or `json-ld` | One JSON-LD 1.1 document with a local context and `@graph`. |
+| `duckdb` | `shred` writes to its incremental target. Enrichment exports require a **new** output file and write just the definition and link tables, not a copy of the source database. |
+
+A trailing slash (`-o results/`) selects a Parquet folder. For enrichments this splits definitions and links into two files using the chosen table names. For document input it writes the one-shot `nodes`, `pathways` and `variants` files. A folder must be new or empty.
+
+JSON-LD represents **structure**, not a crosswalk to a domain vocabulary. Standalone shreds use graph-local blank node IDs and `parent` links. Enrichment graphs use `urn:krang:node:<document_id>:<node_id>` so pathway and variant exports from the same database refer to the same occurrences. Each definition appears once; variants link to their pathways. Steps and attributes are ordered lists. Definition IDs and source number tokens are strings to avoid numeric rounding.
 
 ### Python and SQL
 

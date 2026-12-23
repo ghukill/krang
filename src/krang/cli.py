@@ -14,12 +14,12 @@ import duckdb
 
 from . import Format, Node, Rule, Step
 from .output import display
-from .pipeline import destination, document_query, export
+from .pipeline import destination, document_query, export, export_enrichment
 from .store import Tables, append_nodes, enrich
 
 _INPUTS = get_args(Format)
 _INPUT_SUFFIXES = {fmt: fmt for fmt in _INPUTS} | {"htm": "html", "yml": "yaml"}
-_OUTPUTS = ("jsonl", "csv", "tsv", "parquet", "duckdb", "tree")
+_OUTPUTS = ("jsonl", "jsonld", "json-ld", "csv", "tsv", "parquet", "duckdb", "tree")
 
 
 def _rules(items: list) -> tuple[Rule, ...]:
@@ -185,20 +185,73 @@ def tables_from(args: argparse.Namespace) -> Tables:
     )
 
 
+def _formats(outputs: argparse._ActionsContainer) -> argparse._MutuallyExclusiveGroup:
+    formats = outputs.add_mutually_exclusive_group()
+    formats.add_argument(
+        "-t",
+        "--to",
+        dest="writer",
+        metavar="FORMAT",
+        choices=_OUTPUTS,
+        help=", ".join(_OUTPUTS),
+    )
+    formats.add_argument(
+        "--tree",
+        dest="writer",
+        action="store_const",
+        const="tree",
+        help=argparse.SUPPRESS,
+    )
+    return formats
+
+
+def _writer(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, default: str = "jsonl"
+) -> None:
+    folder = args.output.endswith(("/", os.sep))
+    if folder and args.writer in (None, "parquet"):
+        args.writer = "parquet-folder"
+    elif folder:
+        parser.error("a folder output requires Parquet")
+    if args.writer is None:
+        suffix = Path(args.output).suffix[1:].lower()
+        args.writer = suffix if suffix in _OUTPUTS else default
+    if args.writer == "json-ld":
+        args.writer = "jsonld"
+    if args.writer == "duckdb" and args.output == "-":
+        parser.error("DuckDB requires --output PATH, not stdout")
+
+
+def _target(output: str) -> Path | None:
+    if output != "-":
+        return Path(output)
+    if isinstance(sys.stdout, TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8", errors="strict", newline="")
+    return None
+
+
+def _broken_pipe() -> int:
+    # A consumer like head finished early. Avoid a second flush at exit.
+    with open(os.devnull, "wb") as sink:
+        os.dup2(sink.fileno(), sys.stdout.fileno())
+    return 0
+
+
 def _shred_arguments(
     argv: list[str],
 ) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(
         prog="krang shred",
         allow_abbrev=False,
-        description="Append complete documents to a DuckDB nodes table.",
-        usage="krang shred [options] INPUT (DATABASE | -o DATABASE)",
+        description="Append documents to DuckDB, or export nodes with --to or --output.",
+        usage="krang shred [options] INPUT (DATABASE | -o PATH | --to FORMAT)",
     )
     parser.add_argument("paths", nargs="*", metavar="PATH")
     parser.add_argument("-i", "--input", help="input path or - for stdin")
     parser.add_argument(
-        "-o", "--output", help="DuckDB file instead of final positional argument"
+        "-o", "--output", help="DuckDB target, export path, or - for stdout"
     )
+    _formats(parser)
     parser.add_argument(
         "--recreate", action="store_true", help="replace the target nodes table"
     )
@@ -206,20 +259,27 @@ def _shred_arguments(
     _reader_options(parser)
     args = parser.parse_intermixed_args(argv)
     if args.output is None and len(args.paths) == (1 if args.input else 2):
+        if args.writer not in (None, "duckdb"):
+            parser.error(
+                "use --output for a non-DuckDB export, not a positional database"
+            )
         args.output = args.paths.pop()
-    if (
-        not args.output
-        or args.output == "-"
-        or len(args.paths) > (0 if args.input else 1)
+        args.writer = "duckdb"
+    if (not args.output and not args.writer) or len(args.paths) > (
+        0 if args.input else 1
     ):
         parser.error(
-            "provide a DuckDB target as the final argument or --output, not both"
+            "provide a DuckDB target as the final argument or --output, not both; or use --to FORMAT"
         )
     args.file = args.paths[0] if args.paths else None
     args.sql = None
-    args.writer = "nodes"
     args.variant_skip_attribute = []
     _normalize_input(parser, args)
+    _writer(parser, args, "jsonl" if args.output == "-" else "duckdb")
+    if args.writer == "duckdb":
+        args.writer = "nodes"
+    elif args.recreate or args.schema != "main" or args.nodes != "nodes":
+        parser.error("--recreate, --schema and --nodes require a DuckDB target")
     return parser, args
 
 
@@ -227,10 +287,19 @@ def _enrichment(kind: str, argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog=f"krang {kind}",
         allow_abbrev=False,
-        description=f"Add missing {kind} and occurrence links to a DuckDB file.",
+        description=(
+            f"Add missing {kind} and links to a DuckDB file. "
+            "Use --to or --output to export all occurrences read-only instead."
+        ),
     )
     parser.add_argument("database", type=Path)
     table_options(parser, kind)
+    parser.add_argument(
+        "-o",
+        "--output",
+        help="export all occurrences to PATH or - for stdout without modifying DATABASE",
+    )
+    _formats(parser)
     parser.add_argument(
         "--recreate",
         action="store_true",
@@ -241,16 +310,33 @@ def _enrichment(kind: str, argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if kind == "variants":
         _normalize_skips(parser, args)
+    skips = getattr(args, "variant_skip_attribute", [])
+    external = args.output is not None or args.writer is not None
+    if external:
+        if args.recreate:
+            parser.error("--recreate cannot be used with a read-only export")
+        args.output = args.output or "-"
+        _writer(
+            parser, args, "duckdb" if args.output.lower().endswith(".db") else "jsonl"
+        )
     try:
         tables = tables_from(args)
-        with duckdb.connect(str(args.database.resolve(strict=True))) as db:
-            enrich(
-                db,
-                tables,
-                kind,
-                skips=getattr(args, "variant_skip_attribute", []),
-                recreate=args.recreate,
-            )
+        source = args.database.resolve(strict=True)
+        if not external:
+            with duckdb.connect(str(source)) as db:
+                enrich(db, tables, kind, skips=skips, recreate=args.recreate)
+        else:
+            target = _target(args.output)
+            if target is not None and target.exists() and target.samefile(source):
+                parser.error("output must not be the input database")
+            with (
+                destination(target, args.writer) as path,
+                duckdb.connect(str(source), read_only=True) as db,
+            ):
+                export_enrichment(db, tables, kind, skips, args.writer, path)
+            sys.stdout.flush()
+    except BrokenPipeError:
+        return _broken_pipe()
     except (OSError, ValueError, duckdb.Error) as exc:
         print(f"krang {kind}: {exc}", file=sys.stderr)
         return 1
@@ -293,22 +379,7 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         help="file, - for stdout (default), or FOLDER/ for nodes, pathways and variants "
         "as Parquet",
     )
-    formats = outputs.add_mutually_exclusive_group()
-    formats.add_argument(
-        "-t",
-        "--to",
-        dest="writer",
-        metavar="FORMAT",
-        choices=_OUTPUTS,
-        help=", ".join(_OUTPUTS),
-    )
-    formats.add_argument(
-        "--tree",
-        dest="writer",
-        action="store_const",
-        const="tree",
-        help=argparse.SUPPRESS,
-    )
+    formats = _formats(outputs)
     formats.add_argument(
         "--pathways",
         dest="writer",
@@ -333,16 +404,7 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
     if args.sql is not None and args.documents is not None:
         parser.error("choose either --sql or --documents to define document boundaries")
     _normalize_input(parser, args)
-    folder = args.output.endswith(("/", os.sep))
-    if folder and args.writer in (None, "parquet"):
-        args.writer = "parquet-folder"
-    elif folder:
-        parser.error("a folder output requires Parquet")
-    if args.writer is None:
-        suffix = Path(args.output).suffix[1:].lower()
-        args.writer = suffix if suffix in _OUTPUTS else "jsonl"
-    if args.writer == "duckdb" and args.output == "-":
-        parser.error("DuckDB requires --output PATH, not stdout")
+    _writer(parser, args)
     layered = ("duckdb", "parquet-folder", "pathways")
     if args.variant_skip_attribute and args.writer not in layered:
         parser.error(
@@ -375,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     source = Path(args.file) if args.file != "-" else None
     if source is None and args.sql is None:
         source = sys.stdin.buffer
-    target = None if args.output == "-" else Path(args.output)
+    target = _target(args.output)
     try:
         rules = ()
         if args.embedded:
@@ -388,8 +450,6 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("output must not be the input file")
             if args.embedded and target.samefile(args.embedded):
                 parser.error("output must not be the rules file")
-        if target is None and isinstance(sys.stdout, TextIOWrapper):
-            sys.stdout.reconfigure(encoding="utf-8", errors="strict", newline="")
         with destination(target, args.writer) as path:
             database = str(path) if args.writer in ("duckdb", "nodes") else ":memory:"
             with duckdb.connect(database) as db:
@@ -420,10 +480,7 @@ def main(argv: list[str] | None = None) -> int:
                     export(db, query, params, args.writer, path, _tree_line)
         sys.stdout.flush()
     except BrokenPipeError:
-        # A consumer like `head` finished early. Avoid a second flush at exit.
-        with open(os.devnull, "wb") as sink:
-            os.dup2(sink.fileno(), sys.stdout.fileno())
-        return 0
+        return _broken_pipe()
     except (OSError, ValueError, ImportError, duckdb.Error) as exc:
         print(f"krang: {args.file}: {exc}", file=sys.stderr)
         return 1

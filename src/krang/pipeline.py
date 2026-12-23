@@ -14,13 +14,15 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 
+from . import jsonld
 from .embedded import Rule
 from .model import _COLUMNS, Format, Node, Step
 from .model import with_paths as _with_paths
-from .outline import outline
+from .outline import enrichment_outline, outline
 from .output import staged_file, staged_folder
 from .parse import Input, read_stream
 from .parse_json import _numeric_value
+from .store import Tables, projections, stage_enrichment
 from .udf import register_udf
 
 Source = Input | PathLike[str]
@@ -192,7 +194,7 @@ def destination(target: Path | None, writer: str) -> Generator[Path | None, None
     elif target is not None:
         with staged_file(target, replace=writer not in ("duckdb", "nodes")) as staged:
             yield staged
-    elif writer in ("jsonl", "tree", "pathways"):
+    elif writer in ("jsonl", "jsonld", "tree", "pathways"):
         yield None
     else:
         # COPY needs a seekable destination for Parquet. Don't emit a partial
@@ -245,31 +247,114 @@ def with_paths(
     yield from _with_paths(nodes)
 
 
-def _lines(
-    db: duckdb.DuckDBPyConnection, tree: Callable[[Node], str] | None
-) -> Iterator[str]:
-    # Restore the JSON types used by the v1 text displays. COPY ... FORMAT JSON
-    # would quote numbers as strings or normalize their original tokens.
+def _records(db: duckdb.DuckDBPyConnection, query: str | None = None) -> Iterator[dict]:
+    if query is not None:
+        db.execute(query)
     columns = [col[0] for col in db.description]
     while batch := db.fetchmany(2048):
         for row in batch:
-            fields = dict(zip(columns, row))
-            doc_id = (
-                json.dumps(fields.pop("document_id"), default=str)
-                if "document_id" in fields
-                else None
-            )
-            node = _node(fields)
-            if tree:
-                line = tree(node)
-                if node.depth == 0 and doc_id is not None:
-                    line += f" [{doc_id}]"
-                yield line
+            yield dict(zip(columns, row))
+
+
+def _lines(
+    db: duckdb.DuckDBPyConnection, tree: Callable[[Node], str] | None
+) -> Iterator[str]:
+    # Restore native JSON types and original number tokens in node displays.
+    for fields in _records(db):
+        doc_id = (
+            json.dumps(fields.pop("document_id"), default=str)
+            if "document_id" in fields
+            else None
+        )
+        node = _node(fields)
+        if tree:
+            line = tree(node)
+            if node.depth == 0 and doc_id is not None:
+                line += f" [{doc_id}]"
+        else:
+            line = node.to_json()
+            if doc_id is not None:
+                line = '{"document_id":' + doc_id + "," + line[1:]
+        yield line
+
+
+def _write_lines(path: Path | None, lines: Iterable[str]) -> None:
+    sink = (
+        path.open("w", encoding="utf-8", newline="")
+        if path
+        else nullcontext(sys.stdout)
+    )
+    with sink as stream:
+        for line in lines:
+            print(line, file=stream)
+
+
+def _copy(
+    db: duckdb.DuckDBPyConnection,
+    query: str,
+    params: list,
+    writer: str,
+    path: Path | None,
+) -> None:
+    assert path is not None
+    if writer == "parquet":
+        options = _PARQUET
+    else:
+        delimiter = "," if writer == "csv" else "\t"
+        options = f"FORMAT CSV, HEADER, DELIMITER '{delimiter}', NULL '\\N', NEW_LINE '\\r\\n'"
+    db.execute(f"COPY ({query}) TO ? ({options})", [*params, str(path)])
+
+
+def export_enrichment(
+    db: duckdb.DuckDBPyConnection,
+    tables: Tables,
+    kind: str,
+    skips: list[str],
+    writer: str,
+    path: Path | None,
+) -> None:
+    """Export every applicable occurrence, regardless of durable coverage."""
+    stage_enrichment(db, tables, kind, skips)
+    definitions, links = projections(kind)
+    definitions = f"SELECT DISTINCT * FROM ({definitions})"
+    if writer in ("duckdb", "parquet-folder"):
+        assert path is not None
+        names = tables.roles(kind)[-2:]
+        if names[0] == names[1]:
+            raise ValueError("definition and link names must be distinct")
+        if writer == "duckdb":
+            db.execute("ATTACH ? AS _export (READ_WRITE)", [str(path)])
+            db.execute(f"CREATE SCHEMA IF NOT EXISTS _export.{tables.schema}")
+        for name, sql in zip(names, (definitions, links), strict=True):
+            if writer == "duckdb":
+                db.execute(f"CREATE TABLE _export.{name} AS {sql}")
             else:
-                line = node.to_json()
-                if doc_id is not None:
-                    line = '{"document_id":' + doc_id + "," + line[1:]
-                yield line
+                _copy(
+                    db,
+                    sql,
+                    [],
+                    "parquet",
+                    path / (name.split(".")[-1].strip('"') + ".parquet"),
+                )
+        return
+    if writer == "tree":
+        _write_lines(path, enrichment_outline(db, tables.nodes, tables.pathways, kind))
+        return
+    if writer == "jsonld":
+        graph = jsonld.enrichment(kind, _records(db, definitions), _records(db, links))
+        _write_lines(path, jsonld.graph(graph))
+        return
+    query = "FROM _krang_stage ORDER BY document_id, node_id"
+    if writer == "jsonl":
+        _write_lines(
+            path, (json.dumps(row, default=str) for row in _records(db, query))
+        )
+        return
+    if writer in ("csv", "tsv"):
+        # Keep structured steps and qualifying attributes parseable in flat files.
+        nested = "steps" if kind == "pathways" else "attributes"
+        query = f"SELECT * REPLACE (to_json({nested}) AS {nested}) {query}"
+    _copy(db, query, [], writer, path)
 
 
 def export(
@@ -290,26 +375,15 @@ def export(
         "SELECT * EXCLUDE (document, fmt), "
         f"unnest(krang(document, fmt), recursive := true) FROM ({query})"
     )
-    if writer in ("jsonl", "tree", "pathways"):
-        if writer == "pathways":
-            lines = outline(db)
+    if writer == "pathways":
+        _write_lines(path, outline(db))
+    elif writer in ("jsonl", "tree", "jsonld"):
+        db.execute(query, params)
+        if writer == "jsonld":
+            _write_lines(path, jsonld.graph(jsonld.nodes(_records(db))))
         else:
-            db.execute(query, params)
-            lines = _lines(db, tree if writer == "tree" else None)
-        sink = (
-            path.open("w", encoding="utf-8", newline="")
-            if path
-            else nullcontext(sys.stdout)
-        )
-        with sink as stream:
-            for line in lines:
-                print(line, file=stream)
+            _write_lines(path, _lines(db, tree if writer == "tree" else None))
     else:
-        assert path is not None
-        if writer == "parquet":
-            options = _PARQUET
-        else:
+        if writer in ("csv", "tsv"):
             query = _delimited(query)
-            delimiter = "," if writer == "csv" else "\t"
-            options = f"FORMAT CSV, HEADER, DELIMITER '{delimiter}', NULL '\\N', NEW_LINE '\\r\\n'"
-        db.execute(f"COPY ({query}) TO ? ({options})", [*params, str(path)])
+        _copy(db, query, params, writer, path)

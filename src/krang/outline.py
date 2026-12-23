@@ -58,19 +58,14 @@ def _text(step: dict, parent: dict | None, attributes: list[tuple]) -> str:
     return text.strip()
 
 
-def outline(db: duckdb.DuckDBPyConnection) -> Iterator[str]:
-    """Yield one indented line per variant, then the attributes that split most."""
-    many = "document_id" in db.table("nodes").columns
-    docs = "count(DISTINCT document_id)" if many else "1"
+def _render(rows: list[tuple], many: bool) -> Iterator[str]:
     root = _Place()
-    for steps, attributes, documents, hits in db.execute(
-        _COUNTS.format(docs=docs)
-    ).fetchall():
+    for steps, attributes, documents, hits in rows:
         place, parent = root, None
         for i, step in enumerate(steps, 1):
-            own = [(a["name"], a["value"]) for a in attributes if a["step"] == i]
-            key = (*step.values(), *own)
-            line = _text(step, parent, own)
+            own = [a for a in attributes if a["step"] == i]
+            key = (*step.values(), *(tuple(a.values()) for a in own))
+            line = _text(step, parent, [(a["name"], a["value"]) for a in own])
             place = place.children.setdefault((key, line), _Place())
             parent = step
         place.counts = (documents, hits) if many else (hits,)
@@ -85,6 +80,31 @@ def outline(db: duckdb.DuckDBPyConnection) -> Iterator[str]:
         yield f"{counts}  {'  ' * depth}{line}"
         stack.extend((depth + 1, item) for item in reversed(place.children.items()))
 
+
+def enrichment_outline(
+    db: duckdb.DuckDBPyConnection, nodes: str, paths: str, kind: str
+) -> Iterator[str]:
+    """Count structural occurrences, not their text and attribute links."""
+    structural = kind == "pathways"
+    join = "" if structural else f"JOIN {paths} USING (pathway_id)"
+    attrs = "[]" if structural else "attributes"
+    rows = db.sql(f"""
+        SELECT steps, {attrs}, count(DISTINCT document_id), count(*)
+        FROM _krang_stage {join}
+        JOIN {nodes} n USING (document_id, node_id)
+        WHERE n.kind NOT IN ('attribute', 'text')
+        GROUP BY ALL ORDER BY min((document_id, node_id))
+    """).fetchall()
+    yield from _render(rows, True)
+    yield ""
+    yield f"{len(rows):,} {kind}"
+
+
+def outline(db: duckdb.DuckDBPyConnection) -> Iterator[str]:
+    """Yield one indented line per variant, then the attributes that split most."""
+    many = "document_id" in db.table("nodes").columns
+    docs = "count(DISTINCT document_id)" if many else "1"
+    yield from _render(db.execute(_COUNTS.format(docs=docs)).fetchall(), many)
     pathways, variants = db.execute(
         "SELECT (SELECT count(*) FROM pathways), (SELECT count(*) FROM variants)"
     ).fetchall()[0]
