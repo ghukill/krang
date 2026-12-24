@@ -11,6 +11,7 @@ from .variants import _hash, _json, _label, skip_names
 
 # Keep the full path during recursion: an embedded document can start inside
 # text or an attribute. Only the final projection uses the owner's path.
+# Python hashes and labels each distinct definition once, not once per node.
 _PATHWAYS = """krang_pathways(src) AS TABLE
 WITH RECURSIVE
   parts AS (
@@ -29,10 +30,17 @@ WITH RECURSIVE
     SELECT document_id, node_id,
            IF(lineage[-1].kind IN ('text', 'attribute'), lineage[:-2], lineage) AS steps
     FROM walk
+  ),
+  definitions AS (
+    SELECT steps, _krang_path_id(steps) AS pathway_id, _krang_label(steps) AS path,
+           nodes
+    FROM (
+      SELECT steps, list(struct_pack(document_id, node_id)) AS nodes
+      FROM owners WHERE len(steps) > 0 GROUP BY steps
+    )
   )
-SELECT document_id, node_id, _krang_path_id(steps) AS pathway_id,
-       _krang_label(steps) AS path, steps
-FROM owners WHERE len(steps) > 0
+SELECT node.document_id, node.node_id, pathway_id, path, steps
+FROM (SELECT unnest(nodes) AS node, pathway_id, path, steps FROM definitions)
 """
 
 # The document root has no definition. Neither does text owned by that root.
@@ -75,17 +83,34 @@ SELECT document_id, node_id, attributes FROM walk WHERE eligible
 _COVERED = (
     "steps IS NOT NULL OR error('missing pathway links; run krang pathways first')"
 )
-_VARIANT_COLUMNS = """document_id, node_id,
-    _krang_variant_id(steps, attributes) AS variant_id, pathway_id, attributes"""
+# A pathway ID determines its steps, so it can stand in for them when grouping.
+_IDENTIFY = """
+  definitions AS (
+    SELECT _krang_variant_id(steps, attributes) AS variant_id, pathway_id, attributes,
+           nodes
+    FROM (
+      SELECT pathway_id, attributes, any_value(steps) AS steps,
+             list(struct_pack(document_id, node_id)) AS nodes
+      FROM qualified GROUP BY pathway_id, attributes
+    )
+  )
+SELECT node.document_id, node.node_id, variant_id, pathway_id, attributes
+FROM (
+  SELECT unnest(nodes) AS node, variant_id, pathway_id, attributes FROM definitions
+)
+"""
 
 _VARIANTS = f"""krang_variants(src, paths := 'pathways', links := 'node_pathways',
                               variant_skip_attribute := []::VARCHAR[]) AS TABLE
-SELECT {_VARIANT_COLUMNS}
-FROM _krang_attributes(src, variant_skip_attribute)
-LEFT JOIN query_table(links) USING (document_id, node_id)
-LEFT JOIN query_table(paths) USING (pathway_id)
-WHERE {_COVERED}
-"""
+WITH
+  qualified AS (
+    SELECT document_id, node_id, pathway_id, steps, attributes
+    FROM _krang_attributes(src, variant_skip_attribute)
+    LEFT JOIN query_table(links) USING (document_id, node_id)
+    LEFT JOIN query_table(paths) USING (pathway_id)
+    WHERE {_COVERED}
+  ),
+{_IDENTIFY}"""
 
 MACROS = (_PATHWAYS, _ATTRIBUTES, _VARIANTS)
 
@@ -160,9 +185,14 @@ def variants(
         assert pathways is not None
     attrs = nodes.query("_nodes", f"FROM _krang_attributes('_nodes', {skips})")
     assert attrs is not None
-    return (
+    result = (
         attrs.set_alias("qualifiers")
         .join(pathways, ["document_id", "node_id"], how="left")
         .filter(_COVERED)
-        .project(_VARIANT_COLUMNS)
+        .query(
+            "_qualified",
+            f"WITH qualified AS (FROM _qualified), {_IDENTIFY}",
+        )
     )
+    assert result is not None
+    return result

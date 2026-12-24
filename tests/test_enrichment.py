@@ -11,6 +11,7 @@ from krang import Rule, Step, pathways, register_udf, shred, variants
 from krang.cli import main
 from krang.explore import Explorer
 from krang.store import Tables
+from krang.variants import _hash
 from tests.test_cli import cli
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hello-world"
@@ -116,6 +117,22 @@ class TestRelations(unittest.TestCase):
                 .fetchall(),
             )
             self.assertEqual(len(actual), 2)
+
+    def test_definitions_are_hashed_once_not_once_per_node(self):
+        nodes = shred("<a>" + '<b id="1">x</b>' * 500 + '<b id="2">y</b></a>')
+        with patch("krang.enrichment._hash", wraps=_hash) as hashed:
+            paths = pathways(nodes).materialize()
+            self.assertEqual(hashed.call_count, 2)
+            linked = variants(nodes, paths).materialize()
+            self.assertEqual(hashed.call_count, 2 + 3)
+        self.assertEqual(len(paths), len(nodes) - 1)
+        self.assertEqual(
+            linked.project("node_id, variant_id").order("node_id").fetchall(),
+            nodes.filter("variant_id IS NOT NULL")
+            .project("node_id, variant_id")
+            .order("node_id")
+            .fetchall(),
+        )
 
 
 class TestIncrementalCommands(unittest.TestCase):
