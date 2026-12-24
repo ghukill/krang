@@ -8,7 +8,7 @@ from typing import Protocol, cast, get_args
 from .documents import select_elements
 from .embedded import Rule, decode, index_rules
 from .model import Format, Node, ShredError, Step, with_paths
-from .parse_csv import parse_delimited
+from .parse_csv import DelimitedRow, parse_delimited
 from .parse_html import parse_html
 from .parse_json import parse_json, select_json
 from .parse_toml import parse_toml
@@ -204,7 +204,7 @@ def iter_nodes(
 
 
 def _shreds(
-    source: Input,
+    source: Input | DelimitedRow,
     format: Format | None,
     selector: str | None,
     namespaces: dict[str, str],
@@ -213,7 +213,12 @@ def _shreds(
     options: ParseOptions,
 ) -> Iterator[Iterator[Node]]:
     """Keep document boundaries outside Node; expand embeddings after selection."""
-    for content in _documents(source, format, selector, namespaces, options):
+    groups = (
+        (source.nodes(),)
+        if isinstance(source, DelimitedRow)
+        else _documents(source, format, selector, namespaces, options)
+    )
+    for content in groups:
         nodes = chain((Node(0, None, None, None, 0, "document"),), content)
         if rules:
             nodes = _expand(nodes, rules, on_skip, options)

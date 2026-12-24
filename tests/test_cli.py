@@ -135,7 +135,12 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), b"original")
 
     def test_escaped_text_and_numbers_are_one_line_each(self):
-        result = cli("--format", "json", data=b'["a\\nb",-0,1e400,false,null]')
+        result = cli(
+            "--format",
+            "json",
+            "--single-document",
+            data=b'["a\\nb",-0,1e400,false,null]',
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         values = [
             json.loads(line, parse_int=str, parse_float=str)["value"]

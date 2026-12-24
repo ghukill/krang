@@ -78,7 +78,7 @@ class TestRelation(unittest.TestCase):
         expected = [
             (i, *row)
             for i, record in enumerate(records, 1)
-            for row in shred(record).order("node_id").fetchall()
+            for row in shred(record, single_document=True).order("node_id").fetchall()
         ]
         path = Path(self.enterContext(TemporaryDirectory())) / "it's[1].NDJSON"
         path.write_text(data, encoding="utf-8")

@@ -16,6 +16,11 @@ from .enrichment import ELIGIBLE, register_enrichment
 from .variants import skip_names
 
 _KEY = "document_id, node_id"
+_PROVENANCE = {
+    "source_path": "VARCHAR",
+    "source_record_number": "BIGINT",
+    "source_document_id": "VARCHAR",
+}
 _PREFIX = "krang:v1:"
 
 
@@ -145,6 +150,8 @@ def append_nodes(
     *,
     selected: bool,
     recreate: bool,
+    source_path: str | None = None,
+    source_ids: bool = False,
 ) -> None:
     """Parse once. Give each document (not each input file or node) a new key."""
     db.begin()
@@ -158,20 +165,39 @@ def append_nodes(
                 ), ids AS (
                     SELECT document_id, uuid() AS id FROM selected GROUP BY document_id
                 )
-                SELECT ids.id AS document_id, selected.* EXCLUDE (document_id)
+                SELECT ids.id AS document_id, selected.document_id AS source_record_number,
+                       NULL::VARCHAR AS source_document_id, selected.* EXCLUDE (document_id)
                 FROM selected JOIN ids USING (document_id)
             """
         else:
-            # Assign one UUID per input record before expanding it into nodes.
+            # Assign keys before expanding records. Source IDs need not be unique.
+            source_id = "source_document_id" if source_ids else "NULL::VARCHAR"
             rows = f"""
-                SELECT id AS document_id, unnest(nodes, recursive := true)
-                FROM (SELECT uuid() AS id, krang(document, fmt) AS nodes FROM ({query}))
+                SELECT id AS document_id, source_record_number, source_document_id,
+                       unnest(nodes, recursive := true)
+                FROM (
+                    SELECT uuid() AS id, row_number() OVER () AS source_record_number,
+                           {source_id} AS source_document_id, krang(document, fmt) AS nodes
+                    FROM ({query})
+                )
             """
-        db.execute(f"CREATE TEMP TABLE _krang_stage AS {rows}", params)
+        db.execute(
+            f"""CREATE TEMP TABLE _krang_stage AS
+                SELECT * EXCLUDE (source_record_number, source_document_id),
+                       ?::VARCHAR AS source_path, source_record_number, source_document_id
+                FROM ({rows})""",
+            [source_path, *params],
+        )
         if exists and recreate:
             db.execute(f"DROP TABLE {tables.nodes}")
         if not exists or recreate:
             _create(db, tables, "nodes", tables.nodes, "FROM _krang_stage", _KEY)
+        else:
+            # Existing Krang tables predate provenance. Never guess it for old rows.
+            columns = db.table(tables.nodes).columns
+            for name, dtype in _PROVENANCE.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE {tables.nodes} ADD COLUMN {name} {dtype}")
         db.execute(f"INSERT INTO {tables.nodes} BY NAME FROM _krang_stage")
         db.commit()
     except Exception:

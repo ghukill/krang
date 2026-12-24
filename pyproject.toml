@@ -1,6 +1,6 @@
 [project]
 name = "krang"
-version = "0.2.0"
+version = "0.3.0a1"
 description = "Shred structured documents into ordered, queryable node rows in DuckDB"
 readme = "README.md"
 authors = [

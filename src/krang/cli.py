@@ -14,17 +14,11 @@ import duckdb
 
 from . import Node, Rule, Step
 from .output import display
-from .pipeline import (
-    InputFormat,
-    destination,
-    document_query,
-    export,
-    export_enrichment,
-)
+from .pipeline import destination, document_query, export, export_enrichment
+from .readers import InputFormat, file_format
 from .store import Tables, append_nodes, enrich
 
 _INPUTS = get_args(InputFormat)
-_INPUT_SUFFIXES = {fmt: fmt for fmt in _INPUTS} | {"htm": "html", "yml": "yaml"}
 _OUTPUTS = ("jsonl", "jsonld", "json-ld", "csv", "tsv", "parquet", "duckdb", "tree")
 
 
@@ -83,10 +77,27 @@ def _tree_line(node: Node) -> str:
 
 def _reader_options(parser: argparse.ArgumentParser) -> None:
     inputs = parser.add_argument_group("reader")
-    inputs.add_argument(
+    boundaries = inputs.add_mutually_exclusive_group()
+    boundaries.add_argument(
         "--documents",
         metavar="PATH",
-        help="one document per XPath (XML/HTML) or JSONPath match",
+        help="one document per XPath or JSONPath match in the original input",
+    )
+    boundaries.add_argument(
+        "--single-document",
+        action="store_true",
+        help="keep a whole JSON array or CSV/TSV table instead of one document per item or row",
+    )
+    inputs.add_argument(
+        "--column",
+        metavar="NAME",
+        help="parse this Parquet or CSV/TSV column as one document per row (see --from)",
+    )
+    inputs.add_argument(
+        "--document-id-column",
+        "--docuent-id-column",
+        metavar="NAME",
+        help="retain this Parquet or CSV/TSV field as source_document_id alongside document_id",
     )
     inputs.add_argument(
         "--namespace",
@@ -101,7 +112,8 @@ def _reader_options(parser: argparse.ArgumentParser) -> None:
         dest="reader",
         metavar="FORMAT",
         choices=("auto", *_INPUTS),
-        help=", ".join((*_INPUTS, "auto")),
+        help="document format (payload format with --column): "
+        + ", ".join((*_INPUTS, "auto")),
     )
     inputs.add_argument(
         "--format", dest="reader", choices=_INPUTS, help=argparse.SUPPRESS
@@ -168,7 +180,7 @@ def _normalize_input(parser: argparse.ArgumentParser, args: argparse.Namespace) 
     args.file = args.input or args.file or "-"
     args.output = args.output or "-"
     if args.reader is None and args.sql is None:
-        args.reader = _INPUT_SUFFIXES.get(Path(args.file).suffix[1:].lower())
+        args.reader = file_format(Path(args.file))
     elif args.reader == "auto":
         args.reader = None
 
@@ -465,6 +477,9 @@ def main(argv: list[str] | None = None) -> int:
                     source,
                     sql=args.sql,
                     format=args.reader,
+                    column=args.column,
+                    document_id_column=args.document_id_column,
+                    single_document=args.single_document,
                     header=args.header,
                     preserve_whitespace=args.preserve_whitespace,
                     documents=args.documents,
@@ -473,19 +488,21 @@ def main(argv: list[str] | None = None) -> int:
                     on_skip=_skip if rules else None,
                     variant_skip_attribute=args.variant_skip_attribute,
                     binary_text=args.writer in ("jsonl", "tree"),
-                ) as (query, params),
+                ) as query,
             ):
                 if args.writer == "nodes":
                     append_nodes(
                         db,
                         tables_from(args),
-                        query,
-                        params,
-                        selected=args.documents is not None,
+                        query.sql,
+                        query.params,
+                        selected=query.selector is not None,
+                        source_path=None if args.file == "-" else args.file,
+                        source_ids=args.document_id_column is not None,
                         recreate=args.recreate,
                     )
                 else:
-                    export(db, query, params, args.writer, path, _tree_line)
+                    export(db, query.sql, query.params, args.writer, path, _tree_line)
         sys.stdout.flush()
     except BrokenPipeError:
         return _broken_pipe()

@@ -2,39 +2,36 @@
 
 from __future__ import annotations
 
-import glob
 import json
 import sys
 from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from os import PathLike
 from pathlib import Path
 from shutil import copyfileobj
 from tempfile import TemporaryDirectory
-from typing import Literal
 
 import duckdb
 
 from . import jsonld
 from .embedded import Rule
-from .model import _COLUMNS, Format, Node, Step
+from .model import _COLUMNS, Node, Step
 from .model import with_paths as _with_paths
 from .outline import enrichment_outline, outline
 from .output import staged_file, staged_folder
-from .parse import Input, _chunks, read_stream
 from .parse_json import _numeric_value
+from .readers import DocumentQuery, InputFormat, Source, file_format, read_source
 from .store import Tables, projections, stage_enrichment
 from .udf import register_udf
-
-Source = Input | PathLike[str]
-# JSON Lines frames multiple documents; the parser and embedded rules see JSON.
-InputFormat = Literal[Format, "jsonl", "ndjson"]
 
 
 def shred(
     source: Source | None = None,
     *,
     format: InputFormat | None = None,
+    column: str | None = None,
+    document_id_column: str | None = None,
+    single_document: bool = False,
     header: bool = True,
     preserve_whitespace: bool = False,
     sql: str | None = None,
@@ -47,9 +44,13 @@ def shred(
     """Shred once into a DuckDB relation backed by a private in-memory database.
 
     Strings and bytes are documents. Use a Path for a file. Streams stay open.
-    A .jsonl or .ndjson path (or format="jsonl") gives one document per record,
-    with one-based document_id. This cannot be combined with documents or sql.
-    Select matches with documents, or supply a trusted SELECT via sql instead.
+    JSON array members, JSON Lines records, CSV/TSV and Parquet rows each
+    get a one-based document_id. Use single_document=True to retain a whole
+    JSON array or CSV/TSV table. An explicit documents selector applies to
+    the original envelope. A trusted SELECT via sql can supply documents instead.
+    For Parquet or delimited files, column selects a payload to parse as format
+    instead of shredding the row. document_id_column retains source_document_id
+    separately; repeated or missing source IDs never merge documents.
     CSV and TSV use the first row as member names, not data. Pass header=False
     to read every row as an array instead. Cell values are always strings.
     XML skips whitespace-only text nodes containing a newline unless
@@ -57,19 +58,17 @@ def shred(
     The database also holds the pathways and variants tables that nodes refer to.
     For an existing DuckDB connection, use register_udf directly.
     """
-    if (
-        format is None
-        and sql is None
-        and isinstance(source, PathLike)
-        and Path(source).suffix.lower() in (".jsonl", ".ndjson")
-    ):
-        format = "jsonl"
+    if format is None and sql is None:
+        format = file_format(source)
     db = duckdb.connect()
     try:
         with document_query(
             db,
             source,
             format=format,
+            column=column,
+            document_id_column=document_id_column,
+            single_document=single_document,
             header=header,
             preserve_whitespace=preserve_whitespace,
             sql=sql,
@@ -78,10 +77,10 @@ def shred(
             embedded=embedded,
             on_skip=on_skip,
             variant_skip_attribute=variant_skip_attribute,
-        ) as (query, params):
+        ) as query:
             # A lazy UDF relation would reread the source and repeat callbacks on
             # every query. The returned table relation keeps its connection alive.
-            _write_layers(db, query, params)
+            _write_layers(db, query.sql, query.params)
         if sql is not None and source is not None:
             db.execute("DETACH src")
         return db.table("nodes")
@@ -91,25 +90,14 @@ def shred(
 
 
 @contextmanager
-def _jsonl_path(source: Source) -> Generator[PathLike[str], None, None]:
-    """Give DuckDB a filename without collecting a stream into one BLOB."""
-    if isinstance(source, PathLike):
-        yield source
-        return
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "input.jsonl"
-        with path.open("wb") as out:
-            for chunk in _chunks(source):
-                out.write(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
-        yield path
-
-
-@contextmanager
 def document_query(
     db: duckdb.DuckDBPyConnection,
     source: Source | None,
     *,
     format: InputFormat | None,
+    column: str | None = None,
+    document_id_column: str | None = None,
+    single_document: bool = False,
     sql: str | None,
     documents: str | None,
     namespaces: dict[str, str] | None,
@@ -119,29 +107,52 @@ def document_query(
     preserve_whitespace: bool = False,
     header: bool = True,
     binary_text: bool = False,
-) -> Generator[tuple[str, list], None, None]:
+) -> Generator[DocumentQuery, None, None]:
     """Configure the shredder and select its (document, fmt) inputs.
 
     Values are bound as parameters. Only sql is executable.
     """
     if sql is not None and documents is not None:
         raise ValueError("choose either sql or documents to define document boundaries")
-    json_lines = format in ("jsonl", "ndjson")
-    if json_lines and (sql is not None or documents is not None):
-        raise ValueError("JSON Lines input cannot use --sql or --documents")
-    register_udf(
-        db,
-        documents=documents,
-        namespaces=namespaces,
-        embedded=embedded,
-        on_skip=on_skip,
-        variant_skip_attribute=variant_skip_attribute,
-        preserve_whitespace=preserve_whitespace,
-        header=header,
-        _binary_text=binary_text,
-    )
-    fmt = "auto" if format is None else format
     if sql is not None:
+        if format in ("jsonl", "ndjson", "parquet"):
+            raise ValueError(
+                "--sql rows must be single documents, not JSON Lines or Parquet"
+            )
+        if column is not None or document_id_column is not None or single_document:
+            raise ValueError("--sql already defines the document and ID columns")
+    with ExitStack() as stack:
+        query = None
+        if sql is None:
+            if source is None:
+                raise TypeError("shred requires a source or sql")
+            query = stack.enter_context(
+                read_source(
+                    db,
+                    source,
+                    format=format,
+                    documents=documents,
+                    single_document=single_document,
+                    header=header,
+                    column=column,
+                    document_id_column=document_id_column,
+                )
+            )
+        register_udf(
+            db,
+            documents=query.selector if query else None,
+            namespaces=namespaces,
+            embedded=embedded,
+            on_skip=on_skip,
+            variant_skip_attribute=variant_skip_attribute,
+            preserve_whitespace=preserve_whitespace,
+            header=header,
+            _binary_text=binary_text,
+        )
+        if query is not None:
+            yield query
+            return
+        assert sql is not None
         if source is not None and not isinstance(source, PathLike):
             raise TypeError("sql accepts only a database Path as source")
         statements = db.extract_statements(sql)
@@ -154,30 +165,10 @@ def document_query(
         if "document" not in columns:
             raise ValueError("--sql requires a column named document")
         key = "document_id" if "document_id" in columns else "row_number() OVER ()"
-        yield f"SELECT {key} AS document_id, document, ? AS fmt FROM krang_input", [fmt]
-    elif source is None:
-        raise TypeError("shred requires a source or sql")
-    elif json_lines:
-        # Raw records, not inferred columns: keep duplicate keys and number tokens.
-        query = """
-            SELECT ordinality AS document_id, json::VARCHAR AS document, 'json' AS fmt
-            FROM read_ndjson_objects(?, hive_partitioning = false) WITH ORDINALITY
-        """
-        with _jsonl_path(source) as path:
-            yield query, [glob.escape(str(path))]
-    elif isinstance(source, PathLike):
-        # Preserve bytes for Expat and the JSON decoder. Both file readers
-        # interpret even bound filenames as globs; a Path names one literal file.
-        yield (
-            (
-                "SELECT coalesce((SELECT content FROM read_blob(?)), "
-                "error('input file not found')) AS document, ? AS fmt"
-            ),
-            [glob.escape(str(source)), fmt],
+        yield DocumentQuery(
+            f"SELECT {key} AS document_id, document, ? AS fmt FROM krang_input",
+            [format or "auto"],
         )
-    else:
-        document = source if isinstance(source, (str, bytes)) else read_stream(source)
-        yield "SELECT ? AS document, ? AS fmt", [document, fmt]
 
 
 # Documents repeat each other's definitions, and an ID determines its row.
@@ -298,20 +289,24 @@ def _lines(
 ) -> Iterator[str]:
     # Restore native JSON types and original number tokens in node displays.
     for fields in _records(db):
-        doc_id = (
-            json.dumps(fields.pop("document_id"), default=str)
-            if "document_id" in fields
-            else None
-        )
+        keys = {
+            name: fields.pop(name)
+            for name in ("document_id", "source_document_id")
+            if name in fields
+        }
         node = _node(fields)
         if tree:
             line = tree(node)
-            if node.depth == 0 and doc_id is not None:
-                line += f" [{doc_id}]"
+            if node.depth == 0 and keys:
+                line += f" [{json.dumps(keys['document_id'], default=str)}]"
+                if "source_document_id" in keys:
+                    value = json.dumps(keys["source_document_id"])
+                    line += f" source_document_id={value}"
         else:
             line = node.to_json()
-            if doc_id is not None:
-                line = '{"document_id":' + doc_id + "," + line[1:]
+            if keys:
+                ids = json.dumps(keys, default=str, separators=(",", ":"))
+                line = ids[:-1] + "," + line[1:]
         yield line
 
 

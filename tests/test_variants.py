@@ -147,17 +147,17 @@ class TestVariants(unittest.TestCase):
                 nodes,
                 "SELECT value FROM n JOIN variants USING (variant_id) "
                 "JOIN pathways USING (pathway_id) "
-                "WHERE path = '#array/[]/goober_value' ORDER BY node_id",
+                "WHERE path = '#object/goober_value' ORDER BY document_id",
             ),
             [("42",), ("101",)],
         )
 
     def test_only_the_document_root_has_no_variant(self):
-        for data, format in (
-            ("<a b='1'>x<c/>y<!--z--></a>", "xml"),
-            ("<!doctype html><p class=x>a<br>b", "html"),
-            ('[1,{"a":null}]', "json"),
-            ("a,b\n1,2\n", "csv"),
+        for data, format, count in (
+            ("<a b='1'>x<c/>y<!--z--></a>", "xml", 1),
+            ("<!doctype html><p class=x>a<br>b", "html", 1),
+            ('[1,{"a":null}]', "json", 2),
+            ("a,b\n1,2\n", "csv", 1),
         ):
             with self.subTest(format=format):
                 self.assertEqual(
@@ -166,7 +166,7 @@ class TestVariants(unittest.TestCase):
                         "SELECT node_id FROM n LEFT JOIN variants USING (variant_id) "
                         "WHERE pathway_id IS NULL",
                     ),
-                    [(0,)],
+                    [(0,)] * count,
                 )
 
     def test_embedded_documents_continue_the_lineage(self):

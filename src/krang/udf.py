@@ -13,6 +13,7 @@ from .enrichment import register_enrichment
 from .model import Format, Node, ShredError
 from .output import text_value
 from .parse import ParseOptions, _shreds
+from .parse_csv import DelimitedRow
 from .variants import Definitions, skip_names
 
 _NODE = {
@@ -152,7 +153,9 @@ def register_udf(
         prefixes: dict[str, str],
         definitions: Definitions | None = None,
     ) -> list[dict]:
-        if not isinstance(document, (bytes, str)):
+        if fmt == "csv-row" and isinstance(document, dict) and selector is None:
+            document = DelimitedRow(**document)
+        elif not isinstance(document, (bytes, str)):
             raise TypeError("krang expects a text or binary document")
         format = None if fmt == "auto" else cast(Format, fmt)
         rows = []

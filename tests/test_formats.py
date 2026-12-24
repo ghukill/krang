@@ -33,16 +33,17 @@ class TestFormats(unittest.TestCase):
         )
 
     def test_no_header_keeps_the_first_row_in_csv_and_tsv(self):
-        expected = shred('[["id","value"],["1","007"]]').order("node_id").fetchall()
+        order = "document_id, node_id"
+        expected = shred('[["id","value"],["1","007"]]').order(order).fetchall()
         for fmt, sep in (("csv", ","), ("tsv", "\t")):
             data = f"id{sep}value\n1{sep}007\n"
             nodes = shred(data, format=fmt, header=False)
-            self.assertEqual(nodes.order("node_id").fetchall(), expected)
+            self.assertEqual(nodes.order(order).fetchall(), expected)
             result = cli("-f", fmt, "--no-header", data=data.encode())
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(
                 [json.loads(row) for row in result.stdout.splitlines()],
-                nodes.project("* EXCLUDE (variant_id)").order("node_id").to_dicts(),
+                nodes.project("* EXCLUDE (variant_id)").order(order).to_dicts(),
             )
 
     def test_headerless_csv_is_positional_and_lossless_for_cell_values(self):
@@ -96,9 +97,10 @@ class TestFormats(unittest.TestCase):
             with self.subTest(fmt=fmt):
                 result = cli("-f", fmt, data=data)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                nodes = shred(data, format=fmt).project("* EXCLUDE (variant_id)")
                 self.assertEqual(
                     [json.loads(row) for row in result.stdout.splitlines()],
-                    [n.to_dict() for n in iter_nodes(data, format=fmt)],
+                    nodes.order("node_id").to_dicts(),
                 )
 
     def test_html5_tree_not_xml(self):
