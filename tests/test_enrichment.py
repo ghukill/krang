@@ -9,8 +9,6 @@ import duckdb
 
 from krang import Rule, Step, pathways, register_udf, shred, variants
 from krang.cli import main
-from krang.explore import Explorer
-from krang.store import Tables
 from krang.variants import _hash
 from tests.test_cli import cli
 
@@ -230,7 +228,7 @@ class TestIncrementalCommands(unittest.TestCase):
             )
             self.assertEqual(db.sql(sql).fetchall(), original)
 
-    def test_selector_custom_schema_and_explorer(self):
+    def test_selector_and_custom_schema(self):
         args = ["--schema", "sea", "--nodes", "barnacles"]
         source = FIXTURES / "hello-world.xml"
         self.run_ok("shred", source, "--documents", "//item", self.file, *args)
@@ -245,21 +243,17 @@ class TestIncrementalCommands(unittest.TestCase):
                 [(2,)],
             )
             self.assertEqual(len(db.table("sea.where_at")), 16)
-            tables = Tables.named("sea", "barnacles", "limpets", "where_at", "details")
-            explorer = Explorer(db, "sample", tables)
-            rows = explorer.paths(
-                {
-                    "source": "",
-                    "attributes": [],
-                    "search": ["goober"],
-                    "sort": "hits",
-                    "offset": 0,
-                }
-            )["rows"]
-            self.assertEqual(
-                sorted(row[-1] for row in db.sql(rows[0]["sql"]).fetchall()),
-                ["101", "42"],
-            )
+            rows = db.sql(
+                """
+                SELECT n.value
+                FROM sea.barnacles n
+                JOIN sea.node_details USING (document_id, node_id)
+                JOIN sea.details v USING (variant_id)
+                JOIN sea.limpets p USING (pathway_id)
+                WHERE contains(p.path, 'goober') AND n.kind = 'text'
+                """
+            ).fetchall()
+            self.assertEqual(sorted(rows), [("101",), ("42",)])
         self.assertIn(
             "dependent",
             self.run_error(

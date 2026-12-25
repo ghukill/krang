@@ -1,4 +1,4 @@
-"""Shred documents, explore their pathways or open a DuckDB shell."""
+"""Shred documents, enrich stored nodes or open a DuckDB shell."""
 
 from __future__ import annotations
 
@@ -192,7 +192,7 @@ def table_options(parser: argparse.ArgumentParser, kind: str) -> None:
         parser.add_argument("--pathways", default="pathways")
     if kind in ("pathways", "variants"):
         parser.add_argument("--node-pathways", help="default: node_<pathways>")
-    if kind in ("variants", "explore"):
+    if kind == "variants":
         parser.add_argument("--variants", default="variants")
         parser.add_argument("--node-variants", help="default: node_<variants>")
 
@@ -366,8 +366,7 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
         prog="krang",
         description=(
             "Use krang shred, krang pathways and krang variants for incremental DuckDB storage. "
-            "Use krang shell for interactive SQL "
-            "or krang explore DATABASE to browse the pathways in a DuckDB output."
+            "Use krang shell for interactive SQL."
         ),
         epilog=(
             "Formats default to file extensions, then XML/JSON detection and JSON Lines output. "
@@ -434,10 +433,6 @@ def _arguments(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Names
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv.copy()
-    if argv and argv[0] == "explore":
-        from .explore import explore
-
-        return explore(argv[1:])
     if argv and argv[0] in ("shell", "--shell"):
         from .shell import shell
 
